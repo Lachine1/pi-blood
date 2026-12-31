@@ -1,6 +1,6 @@
 # Coverage of the Linux preview
 
-This document describes the tested behavior of `pi-blood 0.1.1`. See `PLAN.md` for the intended end state. Pi v1.12.0 is a reference executable, not a dependency of `out/pi-blood`.
+This document describes the tested behavior of `pi-blood 0.1.2`. See `PLAN.md` for the intended end state. Pi v1.12.0 is a reference executable, not a dependency of `out/pi-blood`.
 
 ## Tests that exercise both implementations
 
@@ -12,6 +12,7 @@ This document describes the tested behavior of `pi-blood 0.1.1`. See `PLAN.md` f
 
 ## Native checks
 
+- `tests/idle.py` checks Linux process CPU ticks and voluntary context switches of the main thread while waiting at startup, after a completed file read and in RPC. It also exercises a resize with no keystroke, a missing cursor reply, standalone Escape, a split key sequence, prompt completion and SIGTERM cleanup. The normal wait covers stdin, the resize pipe and the signal descriptor. If the resize watch or signal descriptor is unavailable, the fallback checks every 100 ms while idle.
 - `tests/prompts.py` runs the executable with no programs on `PATH`, changes project trust and uses separate positional prompts. On a system with `strace`, it checks that only the native executable was launched for the `read` case. Node is absent from this call path.
 - `tests/adapters.py` sends real HTTP requests to local test servers for OpenAI Responses and Anthropic Messages. It checks split tool arguments, UTF-8 file output, transcript replay, usage and marker-key isolation. Chat Completions is covered by `tests/flow.py`. No live provider accounts or OAuth flows were exercised.
 - `tests/models.py` checks the pinned catalog, scoped model cycling, same-endpoint selection and restoration. Known official-origin models can report estimated chat cost from the frozen rates. Explicit provider-reported costs take precedence. Treat token counts and prices as estimates, not billing records.

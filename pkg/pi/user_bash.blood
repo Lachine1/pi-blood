@@ -35,7 +35,7 @@ priv fn shell_result(mut app: App, job: UserBash, result: pishell.Outcome) -> Re
 }
 
 priv fn user_shell(mut app: App, signals: std.sys.SignalWatcher)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
     let job = app.shell.clone()
     let cwd = app.opts.cwd.clone()
     let scratch = app.scratch.clone()

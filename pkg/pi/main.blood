@@ -1,7 +1,7 @@
 // Linux/WSL console and the common run loop for print, JSON, TUI and duplex RPC.
 namespace pi
 
-priv fn version() -> str { "pi-blood 0.1.1 (Pi v1.12.0)" }
+priv fn version() -> str { "pi-blood 0.1.2 (Pi v1.12.0)" }
 
 priv fn report(reason: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("pi-blood: $reason")
@@ -20,7 +20,7 @@ priv fn models(opts: piwire.Options) -> str {
 }
 
 priv fn run(mut app: App, signals: std.sys.SignalWatcher) -> u8
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc, piai.Curl } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, piai.Curl } {
     let once = !app.terminal && app.opts.mode != "rpc"
     if app.opts.mode == "json" {
         let header = app.session.header.clone()
@@ -60,7 +60,7 @@ priv fn run(mut app: App, signals: std.sys.SignalWatcher) -> u8
                 continue
             }
             if once || app.eof { break }
-            pump(mut app, signals, if app.terminal { 1 } else { 40 })
+            pump(mut app, signals, true)
         }
     }
     if app.signalled != 0 { return app.signalled }
@@ -128,12 +128,30 @@ priv fn launch() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer std.sys.Signals.close(move signals)?
     if !terminal { return run(mut app, signals) }
+    let entered = provide { TerminalBridge } { std.os.term_enter(0, 1) }
+    if entered == 0 {
+        app.resize_watch = true
+        let result = interact(mut app, signals)
+        // Disarm the wake pipe without flushing the next shell command.
+        let _ = std.os.term_leave(-1)
+        let restored = std.os.term_exit_finish_for(1, 1)
+        if restored != 0 && result == 0 { return report("Terminal restore failed ($restored)") }
+        return result
+    }
+    // A host without a resize watch can still use raw input. Only this
+    // degraded path needs periodic size checks.
     let fd = std.sys.Fs.open("/dev/stdin", .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let saved = std.sys.Tty.raw_mode(fd)?
     defer std.sys.Tty.restore(fd, saved)?
+    interact(mut app, signals)
+}
+
+priv fn interact(mut app: App, signals: std.sys.SignalWatcher) -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, piai.Curl } {
     let full = app.opts.tui_mode == "fullscreen"
     if full { output(mut app, "\x1b[?1049h\x1b[H") }
+    resize(mut app, std.sys.Clock.now())
     redraw(mut app, true)
     let code = run(mut app, signals)
     let cleanup = piui.close(mut app.ui)

@@ -119,7 +119,7 @@ priv fn apply_packet(mut app: App, move p: Packet) needs { std.sys.Clock } {
 
 // Bounded output, bounded time to process abort/steer, and drain on every exit.
 priv fn dispatch(mut app: App, signals: std.sys.SignalWatcher)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc, piai.Curl } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, piai.Curl } {
     intercept(mut app, signals)
     if app.interrupt || app.quit || !app.error.is_empty() {
         piagent.cancel(mut app.agent, now())
@@ -140,7 +140,7 @@ priv fn dispatch(mut app: App, signals: std.sys.SignalWatcher)
                 .Err(.Timeout) => {}
             }
             flush(mut app)
-            if !finished { pump(mut app, signals, 0) }
+            if !finished { pump(mut app, signals, false) }
             if app.interrupt || app.quit || !app.error.is_empty() { stop.store(true, .Release) }
         }
         std.tasks.Task.join_ok(move task)

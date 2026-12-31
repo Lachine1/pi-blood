@@ -83,15 +83,15 @@ priv fn extension_command(mut app: App, text: str) -> bool needs { std.sys.Fs, s
 }
 
 priv fn stopped(mut app: App, signals: std.sys.SignalWatcher) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Process } {
-    pump(mut app, signals, 0)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.sys.Process } {
+    pump(mut app, signals, false)
     app.interrupt || app.quit || !app.error.is_empty()
 }
 
 // The native agent performs validation first. Every still-runnable slot must
 // clear the hook before being sent to any worker, including file and MCP tools.
 priv fn intercept(mut app: App, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
     if app.opts.extensions.is_empty() || app.agent.phase != .Tools { return }
     let host = app.host.clone()
     for i in 0..app.agent.calls.len() {

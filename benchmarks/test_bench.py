@@ -54,6 +54,22 @@ class ReportTests(unittest.TestCase):
         self.data = json.loads((Path(__file__).parent / "results/0.1.1-default.json").read_text())
         self.terminal = next(x for x in self.data["samples"] if x["case"] == "fullscreen")
 
+    def test_versioned_inputs(self):
+        root = Path(__file__).parent / "results"
+        for version in ("0.1.1", "0.1.2"):
+            for profile in ("default", "single"):
+                with self.subTest(version=version, profile=profile):
+                    raw = json.loads((root / f"{version}-{profile}.json").read_text())
+                    stats = report.summarize(raw, check_hashes=True)
+                    self.assertEqual(len(stats), 25)
+                    table = report.table(stats, raw["environment"]["blood"])
+                    self.assertIn(f"| pi-blood {version} |", table.splitlines()[0])
+
+    def test_wrong_version_pin(self):
+        self.data["environment"]["blood"] = report.PORT_VERSION
+        with self.assertRaisesRegex(ValueError, "run.py"):
+            report.summarize(self.data, check_hashes=True)
+
     def test_missing_pair(self):
         self.data["samples"].pop()
         with self.assertRaisesRegex(ValueError, "Incomplete"):

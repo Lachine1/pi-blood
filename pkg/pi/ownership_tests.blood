@@ -134,3 +134,53 @@ test "failed switch retains current session history for subsequent keys" {
     assert app.session.id.is_empty() && app.error.is_empty()
     assert piui.feed(mut app.ui, "\r") == ["submit:still here"]
 }
+
+test "idle waits indefinitely only with working notifications and no pending frame" {
+    let app = boundary_app("fullscreen")
+    app.resize_watch = true
+    assert wait_budget(app, 1, true) == 0
+    app.dirty = false
+    assert wait_budget(app, 1, true) == -1
+    assert wait_budget(app, 1, false) > 0
+    app.resize_watch = false
+    assert wait_budget(app, 1, true) > 0
+    app.terminal = false
+    app.dirty = true
+    assert wait_budget(app, 1, true) == -1
+}
+
+test "one-shot deadlines release the editor on timeout or a cursor reply" {
+    let app = boundary_app("regular")
+    app.resize_watch = true
+    piui.set_terminal(mut app.ui, false, .Reflow)
+    let _ = piui.draw(mut app.ui, 90, 26)
+    assert piui.request_cursor(mut app.ui)
+    app.cursor_deadline = 5000
+    app.escape_deadline = 2000
+    assert wait_budget(app, 1000, true) == 1000
+    assert wait_budget(app, 2000, true) == 0
+    app.escape_deadline = 0
+    assert wait_budget(app, 2000, true) == 3000
+    assert wait_budget(app, 5001, true) == 0
+    assert piui.feed(mut app.ui, "\x1b[8;1R").is_empty()
+    assert wait_budget(app, 3000, true) == 0
+    app.dirty = false
+    assert wait_budget(app, 3000, true) == -1
+}
+
+test "only an ambiguous standalone Escape arms the input timer" {
+    let app = boundary_app("regular")
+    provide { std.sys.Host } {
+        accept_input(mut app, b"hi")
+        assert app.escape_deadline == 0
+        accept_input(mut app, b"\x1b")
+        assert app.escape_deadline > 0
+        accept_input(mut app, b"[")
+        assert app.escape_deadline == 0
+        accept_input(mut app, b"200~paste\x1b")
+        assert app.escape_deadline == 0
+        accept_input(mut app, b"[201~")
+        assert app.escape_deadline == 0
+    }
+    assert piui.feed(mut app.ui, "\r") == ["submit:hipaste"]
+}

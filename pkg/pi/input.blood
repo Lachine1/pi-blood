@@ -1,9 +1,7 @@
 namespace pi
 
-priv fn resize(mut app: App, clock: u64) needs { std.sys.Tty, std.sys.Fs, std.sys.Stdio } {
-    let fd = std.sys.Fs.open("/dev/stdin", .Read) catch { std.sys.IoError { .. } => return }
-    defer std.sys.Fs.close_quiet(move fd)
-    let sz = std.sys.Tty.winsize(fd) catch { std.sys.IoError { .. } => return }
+priv fn resize(mut app: App, clock: u64) needs { std.os.Libc, std.sys.Stdio } {
+    let sz = std.os.term_winsize(0) catch { std.os.Errno { .. } => return }
     if sz.cols == 0 || sz.rows == 0 { return }
     let w = std.num.min<u64>(sz.cols.to_u64(), 1024)
     let h = std.num.min<u64>(sz.rows.to_u64(), 512)
@@ -20,13 +18,9 @@ priv fn resize(mut app: App, clock: u64) needs { std.sys.Tty, std.sys.Fs, std.sy
     }
 }
 
-priv fn redraw(mut app: App, force: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+priv fn redraw(mut app: App, force: bool) needs { std.sys.Clock, std.sys.Stdio } {
     if !app.terminal { return }
     let t = std.sys.Clock.now()
-    if force || t - app.last_size >= 1000000 {
-        resize(mut app, t)
-        app.last_size = t
-    }
     if !force && t < app.cursor_deadline && piui.awaiting_cursor(app.ui) { return }
     if !force && app.agent.phase == .Idle && !app.dirty { return }
     if !force && app.agent.phase != .Idle && (!app.dirty || t - app.last_draw < 16000000) && t - app.last_draw < 90000000 { return }
@@ -86,30 +80,46 @@ priv fn accept_input(mut app: App, bytes: [u8]) needs { std.sys.Fs, std.sys.Cloc
     app.fragment.clear()
     app.fragment.push_bytes(tail)
     if !complete.is_empty() { actions(mut app, complete) }
-    app.last_input = std.sys.Clock.now()
+    app.escape_deadline = if app.fragment.len() == 0 && piui.waiting_escape(app.ui) {
+        std.sys.Clock.now() + 12000000
+    } else { 0 }
 }
 
-priv fn pump(mut app: App, signals: std.sys.SignalWatcher, wait_ms: i32)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Process } {
+priv fn pump(mut app: App, signals: std.sys.SignalWatcher, block: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.sys.Process } {
     if app.quit || !app.error.is_empty() { return }
-    if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(sig) {
-        app.interrupt = true
-        if sig != .Int || !app.terminal || app.agent.phase == .Idle {
-            app.signalled = if sig == .Int { 130 } else if sig == .Hup { 129 } else { 143 }
-            app.quit = true
+    let reading = (app.terminal || app.opts.mode == "rpc") && !app.eof
+    let ready = if reading { wait_ready(app, signals, block) } else { SIGNAL_READY }
+    if ready == -std.os.EINTR { return }
+    if ready < 0 { app.error = "Input wait failed ($ready)"; return }
+    if (ready & SIGNAL_READY) != 0 {
+        let received = std.sys.Signals.try_recv(signals) catch {
+            e => { app.error = "Signal wait: ${e.kind.message()}"; return }
+        }
+        if received is .Some(sig) {
+            app.interrupt = true
+            if sig != .Int || !app.terminal || app.agent.phase == .Idle {
+                app.signalled = if sig == .Int { 130 } else if sig == .Hup { 129 } else { 143 }
+                app.quit = true
+            }
         }
     }
-    if (!app.terminal && app.opts.mode != "rpc") || app.eof || app.quit { return }
-    if std.os.term_poll(0, std.os.POLLIN, wait_ms) > 0 {
+    if !reading || app.quit { return }
+    if (ready & INPUT_READY) != 0 {
         let bytes = std.bytes.Bytes.new()
         let count = std.sys.Stdio.read_in_max(mut bytes, 65536) catch {
             e => { app.error = "stdin: ${e.kind.message()}"; return }
         }
         if count == 0 { app.eof = true }
         accept_input(mut app, bytes.view_of())
-    } else if app.terminal && app.last_input > 0 && std.sys.Clock.now() - app.last_input >= 12000000 {
-        app.last_input = 0
+    } else if app.escape_deadline != 0 && std.sys.Clock.now() >= app.escape_deadline {
+        app.escape_deadline = 0
         actions(mut app, "")
+    }
+    // A detached PTY may change size silently. Recheck on input too, without
+    // waking a quiet editor or opening /dev/stdin for every frame.
+    if app.terminal && ((ready & (INPUT_READY | SIZE_READY)) != 0 || !app.resize_watch) {
+        resize(mut app, std.sys.Clock.now())
     }
     redraw(mut app, false)
 }

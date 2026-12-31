@@ -2,6 +2,7 @@
 """Validate a complete run and reconstruct its Markdown table or JSON statistics."""
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -54,6 +55,20 @@ METRICS = {
 }
 
 
+PREVIOUS_PORT = "pi-blood 0.1.1 (Pi v1.12.0)"
+
+
+def checked_runner(version):
+    # 0.1.1 and 0.1.2 used the same code apart from the expected --version
+    # line. Recreate that single line to verify archived samples without Git.
+    source = (ROOT / "benchmarks/run.py").read_bytes()
+    pin = f'PORT_VERSION = "{PORT_VERSION}"\n'.encode()
+    if source.count(pin) != 1:
+        raise ValueError("Missing runner version pin")
+    original = source.replace(pin, f'PORT_VERSION = "{version}"\n'.encode(), 1)
+    return hashlib.sha256(original).hexdigest()
+
+
 def validate(data, check_hashes=False):
     n = data["rounds"]
     if data["schema"] != 2 or type(n) is not int or n < 2 or n % 2:
@@ -61,7 +76,7 @@ def validate(data, check_hashes=False):
     if len(data["samples"]) != n * len(WORKLOADS):
         raise ValueError("Incomplete or duplicated run")
     env = data["environment"]
-    if env["pi"] != REF_VERSION or env["blood"] != PORT_VERSION:
+    if env["pi"] != REF_VERSION or env["blood"] not in (PREVIOUS_PORT, PORT_VERSION):
         raise ValueError("Unexpected versions")
     apps, control = data["app_cpus"], data["control_cpu"]
     allowed = env["logical_cpus_allowed"]
@@ -72,8 +87,9 @@ def validate(data, check_hashes=False):
     if data["worker_overrides"] != (SINGLE_WORKER if len(apps) == 1 else {}):
         raise ValueError("Unexpected worker configuration")
     if check_hashes:
+        if checked_runner(env["blood"]) != env["runner_sha256"]:
+            raise ValueError("Source differs from measured input: run.py")
         inputs = {
-            "runner_sha256": ROOT / "benchmarks/run.py",
             "test_fixture_sha256": ROOT / "tests/render_compare.py",
             "rpc_fixture_sha256": ROOT / "tests/control.py",
             "pty_fixture_sha256": ROOT / "tests/term.py",
@@ -132,9 +148,10 @@ def cell(stats):
     return f"{stats['median']:.2f} [{stats['q1']:.2f}–{stats['q3']:.2f}]"
 
 
-def table(rows):
+def table(rows, version):
+    label = version.split(" (Pi ", 1)[0]
     lines = [
-        "| Measurement | Pi 1.12.0 | pi-blood 0.1.1 | Change | Blood lower |",
+        f"| Measurement | Pi {REF_VERSION} | {label} | Change | Blood lower |",
         "|:--|--:|--:|--:|--:|",
     ]
     for r in rows.values():
@@ -158,14 +175,15 @@ def main():
     try:
         data = json.loads(opt.samples.read_text(encoding="utf-8"))
         stats = summarize(data, opt.check_inputs)
+        markdown = table(stats, data["environment"]["blood"])
         if opt.check:
-            if opt.check.read_text(encoding="utf-8").count(table(stats)) != 1:
+            if opt.check.read_text(encoding="utf-8").count(markdown) != 1:
                 raise ValueError(f"Missing, duplicated or stale results table in {opt.check}")
             print(f"{opt.samples.name}: verified {len(data['samples'])} pairs, {len(stats)} metrics")
         elif opt.json:
             print(json.dumps(stats, indent=2, allow_nan=False))
         else:
-            print(table(stats), end="")
+            print(markdown, end="")
     except (OSError, TypeError, KeyError, ValueError, RecursionError, OverflowError) as exc:
         parser.error(str(exc))
 

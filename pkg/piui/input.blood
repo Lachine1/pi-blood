@@ -358,6 +358,12 @@ priv fn cursor_report(mut viewport: Viewport, seq: str) {
     viewport.measuring = false
 }
 
+/// Only a standalone Escape needs a timer. A partial CSI, paste delimiter
+/// or UTF-8 sequence must wait for its remaining bytes, not an idle tick.
+pub fn waiting_escape(s: Screen) -> bool {
+    !s.closed && !s.input.pasting && s.input.pending == "\x1b"
+}
+
 priv fn decode_burst(mut s: Screen, mut burst: Burst, single: bool) -> Vec<str> {
     let actions: Vec<str> = []
     if s.closed { return actions }
@@ -365,7 +371,7 @@ priv fn decode_burst(mut s: Screen, mut burst: Burst, single: bool) -> Vec<str> 
     let now_ms = burst.now_ms
     let data: view str = burst.data
     if data.is_empty() {
-        if !s.input.pasting && s.input.pending == "\x1b" {
+        if waiting_escape(s) {
             s.input.pending = ""
             dispatch(mut s, .Escape, first_ms, mut actions)
         }

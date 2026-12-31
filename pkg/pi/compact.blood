@@ -83,7 +83,7 @@ priv fn commit_summary(mut app: App, work: Summary) -> Reply needs { std.sys.Fs,
 // The summary request uses the selected model with *no* tools. The owner
 // remains responsive to RPC abort; neither partial summaries nor errors commit.
 priv fn do_compaction(mut app: App, signals: std.sys.SignalWatcher)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc, piai.Curl } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, piai.Curl } {
     let reason = if app.compact.then_prompt.is_none() { "manual" } else { "threshold" }
     notify(mut app, "{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
     if !app.interrupt && app.error.is_empty() { dispatch(mut app, signals) }

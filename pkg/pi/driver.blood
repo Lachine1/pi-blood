@@ -22,10 +22,10 @@ priv struct App {
     script: Vec<str> = []
     script_at: u64 = 0
     last_draw: u64 = 0
-    last_input: u64 = 0
+    escape_deadline: u64 = 0
     width: u64 = 80
     height: u64 = 24
-    last_size: u64 = 0
+    resize_watch: bool = false
     cursor_deadline: u64 = 0
     error: str = ""
     eof: bool = false
