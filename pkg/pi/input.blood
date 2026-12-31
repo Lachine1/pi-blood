@@ -23,12 +23,13 @@ priv fn resize(mut app: App, clock: u64) needs { std.sys.Tty, std.sys.Fs, std.sy
 priv fn redraw(mut app: App, force: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
     if !app.terminal { return }
     let t = std.sys.Clock.now()
-    if force || t - app.last_size >= 100000000 {
+    if force || t - app.last_size >= 1000000 {
         resize(mut app, t)
         app.last_size = t
     }
     if !force && t < app.cursor_deadline && piui.awaiting_cursor(app.ui) { return }
-    if !force && (!app.dirty || t - app.last_draw < 16000000) && (app.agent.phase == .Idle || t - app.last_draw < 90000000) { return }
+    if !force && app.agent.phase == .Idle && !app.dirty { return }
+    if !force && app.agent.phase != .Idle && (!app.dirty || t - app.last_draw < 16000000) && t - app.last_draw < 90000000 { return }
     let frame = piui.draw(mut app.ui, app.width, app.height)
     output(mut app, frame)
     app.last_draw = t

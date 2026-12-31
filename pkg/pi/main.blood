@@ -60,7 +60,7 @@ priv fn run(mut app: App, signals: std.sys.SignalWatcher) -> u8
                 continue
             }
             if once || app.eof { break }
-            pump(mut app, signals, 40)
+            pump(mut app, signals, if app.terminal { 1 } else { 40 })
         }
     }
     if app.signalled != 0 { return app.signalled }
