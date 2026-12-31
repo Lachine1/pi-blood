@@ -6,7 +6,7 @@ This is an independent native Linux port of [Pi v1.12.0](https://github.com/eare
 
 ## Try it without an API key
 
-Download [the Linux/WSL preview and checksum](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.1). Select `pi-blood-0.1.1-linux-x86_64.tar.gz`, not GitHub’s source-only archive. If you cloned this repo, [build from source](#build-and-verify) instead.
+Download [the Linux preview and checksum](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.1). Select `pi-blood-0.1.1-linux-x86_64.tar.gz`, not GitHub’s source-only archive. If you cloned this repo, [build from source](#build-and-verify) instead.
 
 The archive includes source and a Linux x86-64 executable. The prebuilt binary needs glibc 2.36 or newer (or a compatible backport with `GLIBC_ABI_DT_RELR`) and the OpenSSL build of libcurl 7.85 or newer (`libcurl.so.4` with `CURL_OPENSSL_4`). These are ELF requirements, not a test on every distribution. Extract the archive and run these commands from the `pi-blood` directory.
 
@@ -21,7 +21,7 @@ The example prints `The brass key hangs beside the blue door.` Change `examples/
 
 ## Performance against Pi 1.12.0
 
-The first fullscreen frame appeared in **5.68 ms** with Blood versus **279.31 ms** with upstream Pi on the same WSL2 machine. Idle memory fell from 113.36 to 10.85 MiB. Upstream Pi handled back-to-back keys and window resizes faster.
+The first fullscreen frame appeared in **5.68 ms** with Blood versus **279.31 ms** with upstream Pi on the same Linux VM. Idle memory fell from 113.36 to 10.85 MiB. Upstream Pi handled back-to-back keys and window resizes faster.
 
 | Median, 20 paired runs | Pi 1.12.0 | pi-blood 0.1.1 |
 |:--|--:|--:|

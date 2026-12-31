@@ -1,6 +1,6 @@
 # Pi 1.12.0 vs. pi-blood 0.1.1
 
-On this WSL2 machine, pi-blood drew its first fullscreen frame in **5.68 ms** versus **279.31 ms** for Pi and used **90.4% less idle RSS**. The tradeoff was redraw latency: Pi responded sooner to back-to-back keys and resizes in every paired fullscreen and inline run with the default CPU settings.
+On this Linux VM, pi-blood drew its first fullscreen frame in **5.68 ms** versus **279.31 ms** for Pi and used **90.4% less idle RSS**. The tradeoff was redraw latency: Pi responded sooner to back-to-back keys and resizes in every paired fullscreen and inline run with the default CPU settings.
 
 A new `-p` process reading a file and returning the result took 10.68 ms in Blood and 309.04 ms in Pi. With the editor already open, Enter-to-reply was much closer: 45.03 ms versus 87.14 ms. **These are local application timings, not LLM inference times.** The same loopback service asked both agents to read the file and checked their results.
 
@@ -83,7 +83,7 @@ Both programs ran on logical CPU 2, with `UV_THREADPOOL_SIZE`, `OMP_NUM_THREADS`
 
 ## Test conditions
 
-- Intel Core i5-13400F, WSL2 Linux 6.6.87.2, x86-64, glibc 2.41, libcurl 8.14.1, Python 3.13.5 and `fdfind` 10.2.0. In the main run both programs could use CPUs 0–3. The driver and service used CPU 0. This was a shared machine, not an isolated lab host.
+- Intel Core i5-13400F, Linux 6.6.87.2, x86-64, glibc 2.41, libcurl 8.14.1, Python 3.13.5 and `fdfind` 10.2.0. In the main run both programs could use CPUs 0–3. The driver and service used CPU 0. This was a shared machine, not an isolated lab host.
 - [Upstream Pi](https://github.com/earendil-works/pi/tree/145f6b3a1f9239e82e587ad60a17290227ae1b55/packages/coding-agent): npm `@earendil-works/pi-coding-agent@1.12.0` on Node v22.24.0. [Native release](https://github.com/Lachine1/pi-blood/tree/v0.1.1): Blood 0.0.28, Clang 19, `--release`. A clean clone of the tag reproduced the 3,320,256-byte packaged executable, SHA-256 `a601df1be0c8eaa140329d1794ebac9147c48b0f1522a7423d2bdf4521ab0fb7`.
 - Each profile ran 2 discarded warmup rounds, then 20 measured rounds of 5 workloads. The starting workload rotated. Each program went first in 10 of 20 pairs per workload. Across profiles: **200 measured pairs (400 processes), plus 40 warmup processes**. All checks passed. No measured samples were trimmed. The [report script](report.py) uses linear interpolation between ordered samples (`statistics.quantiles`, inclusive).
 
