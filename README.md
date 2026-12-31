@@ -1,6 +1,6 @@
 # Pi in Blood
 
-This is an independent native Linux/WSL port of [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent). The executable runs the agent loop, streams model responses, executes tools and writes Pi v3 session files. It does not launch the original Pi program. Node is optional for loading a trusted local extension.
+This is an independent native Linux port of [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent). The executable runs the agent loop, streams model responses, executes tools and writes Pi v3 session files. It does not launch the original Pi program. Node is optional for loading a trusted local extension.
 
 **Preview, not a drop-in replacement.** [What works and what differs](docs/COVERAGE.md) lists tested behavior, including terminal differences. [The port plan](PLAN.md) describes the longer-term target.
 
