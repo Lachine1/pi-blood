@@ -1,0 +1,199 @@
+namespace piui
+
+priv struct Frame {
+    rows: Vec<str> = []
+    cursor_row: u64 = 0
+    cursor_column: u64 = 0
+}
+
+priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+// Match JS toFixed(1) on nonnegative, bounded token counts and rates. Scale
+// the fractional part, not the whole number, to preserve the side of a tie.
+priv fn decimal_tenth(n: f64) -> u64 {
+    let integral = n.to_u64()
+    integral * 10 + ((n - integral.to_f64()) * 10.0).round().to_u64()
+}
+
+priv fn tokens(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 10000 { return "${tenths(decimal_tenth(n.to_f64() / 1000.0))}k" }
+    if n < 1000000 { return "${(n + 500) / 1000}k" }
+    if n < 10000000 { return "${tenths(decimal_tenth(n.to_f64() / 1000000.0))}M" }
+    "${(n + 500000) / 1000000}M"
+}
+
+priv fn stats_line(s: Screen, width: u64) -> str {
+    let parts: Vec<str> = []
+    if s.stats.input > 0 { parts.push("↑${tokens(s.stats.input)}") }
+    if s.stats.output > 0 { parts.push("↓${tokens(s.stats.output)}") }
+    if s.stats.read > 0 { parts.push("R${tokens(s.stats.read)}") }
+    if s.stats.write > 0 { parts.push("W${tokens(s.stats.write)}") }
+    if (s.stats.read > 0 || s.stats.write > 0) && s.stats.hit_rate is .Some(rate) {
+        parts.push("CH${tenths(rate)}%")
+    }
+    if s.stats.cost_micros > 0 {
+        let mills = (s.stats.cost_micros + 500) / 1000
+        let digits = "${1000 + mills % 1000}"
+        parts.push("$$${mills / 1000}.${digits[1..]}")
+    }
+    let color = ""
+    let context = ""
+    if s.stats.window > 0 {
+        let percent = s.stats.latest.to_f64() / s.stats.window.to_f64() * 100.0
+        if percent > 90.0 { color = s.colors.red.clone() }
+        else if percent > 70.0 { color = s.colors.yellow.clone() }
+        let auto = if s.automatic { " (auto)" } else { "" }
+        context = "${tenths(decimal_tenth(percent))}%/${tokens(s.stats.window)}$auto"
+        parts.push(context.clone())
+    }
+    if parts.is_empty() { parts.push("${tokens(s.stats.latest)} tokens") }
+    let full = std.text.join(parts, " ")
+    let left = ellipsis(full, width)
+    let right = if s.model.is_empty() { "no-model" } else { s.model.clone() }
+    if !s.thinking.is_empty() && (s.supports_thinking || s.thinking != "off") {
+        let level = if s.thinking == "off" { "thinking off" } else { s.thinking.clone() }
+        right.push(" • $level")
+    }
+    right = clip(right, sub(width, cells(left) + 2))
+    let gap = repeated(" ", sub(width, cells(left) + cells(right)))
+    if color.is_empty() || left != full { return tint("$left$gap$right", s.colors.dim) }
+    let prefix = left[..left.len() - context.len()].clone()
+    "${tint(prefix, s.colors.dim)}${tint(context, color)}${tint("$gap$right", s.colors.dim)}"
+}
+
+priv fn border_color(s: Screen) -> view str {
+    if s.editor.doc.text.trim().starts_with("!") { return s.colors.bash }
+    match s.thinking {
+        "minimal" => s.colors.minimal
+        "low" => s.colors.low
+        "medium" => s.colors.medium
+        "high" => s.colors.high
+        "xhigh" => s.colors.xhigh
+        "max" => s.colors.max
+        _ => s.colors.off
+    }
+}
+
+priv const SPIN: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+priv fn border(s: Screen, width: u64, hidden: u64, top: bool) -> str {
+    let start = ""
+    if s.busy && top {
+        let spinner = SPIN[s.viewport.spinner]
+        let status = if s.aborting { "Aborting" } else { s.status.clone() }
+        start = if width >= 7 { "── $spinner ${clip(status, width - 6)} " } else { spinner.clone() }
+    }
+    let used = cells(start)
+    if hidden > 0 {
+        let direction = if top { "↑" } else { "↓" }
+        let label = " $direction $hidden more "
+        let length = cells(label)
+        if width >= used + length + 2 {
+            let left = std.num.max(used + 1, (width - length) / 2)
+            start.push(repeated("─", left - used))
+            start.push(label)
+        } else if start.is_empty() { start = ellipsis("───$label", width) }
+    }
+    start.push(repeated("─", sub(width, cells(start))))
+    tint(start, border_color(s))
+}
+
+priv fn menu_rows(mut rows: Vec<str>, editor: Editor, width: u64, shown: u64, colors: Palette) {
+    if shown == 0 { return }
+    let count = editor.menu.len()
+    let first = std.num.min(sub(editor.selected, shown / 2), count - shown)
+    for i in first..first + shown {
+        let selected = i == editor.selected
+        let mark = if selected { "→ " } else { "  " }
+        let title = clip("$mark${editor.menu[i].name}", width)
+        let row = tint(title, if selected { colors.violet } else { colors.text })
+        if width > 40 {
+            let pad = std.num.max(1, sub(20, cells(title)))
+            let help = clip(editor.menu[i].help, sub(width, cells(title) + pad + 2))
+            row.push(repeated(" ", pad))
+            row.push(tint(help, if selected { colors.violet } else { colors.dim }))
+        }
+        rows.push(row)
+    }
+}
+
+priv fn editor_row(doc: Document, row: Row, focused: bool, width: u64) -> str {
+    if row.width > sub(width, 1) {
+        return if focused { tint(" ", "7") } else { clip(doc.text[row.start..row.end], width) }
+    }
+    if !focused { return doc.text[row.start..row.end].clone() }
+    let line = doc.text[row.start..doc.cursor].clone()
+    if doc.cursor == row.end { line.push(tint(" ", "7")) }
+    else {
+        let next = next_cell(doc.text, doc.cursor).0
+        line.push(tint(doc.text[doc.cursor..next].clone(), "7"))
+        line.push(doc.text[next..row.end])
+    }
+    line
+}
+
+priv fn margin(width: u64, padding: u64) -> u64 {
+    std.num.min(padding, sub(width, 1) / 2)
+}
+
+// Both vertical movement and painting must agree about the cursor reserve.
+// With a horizontal margin the caret may use its first trailing cell.
+priv fn wrap_width(width: u64, padding: u64) -> u64 {
+    let pad = margin(width, padding)
+    if pad == 0 { std.num.max(1, sub(width, 1)) } else { width - 2 * pad }
+}
+
+// Fixed dock in fullscreen; the same components follow the document in regular
+// mode. Shrink optional chrome first, always keeping the insertion point visible.
+priv fn dock(mut s: Screen, width: u64, height: u64) -> Frame {
+    let frame = Frame {}
+    let borders: u64 = if height >= 3 { 2 } else { 0 }
+    let footer: u64 = if height >= 6 { 2 } else if height >= 4 { 1 } else { 0 }
+    let free = height - borders - footer
+    let pad = margin(width, s.layout.editor_padding)
+    let indent = repeated(" ", pad)
+    let layout = wrap(s.editor.doc.text, wrap_width(width, pad))
+    let current = row_at(layout, s.editor.doc.cursor)
+    let maximum = std.num.max(5, height * 3 / 10)
+    // The persistent blank row belongs to the composer, not to each completed
+    // assistant card. It is also present before any conversation has begun.
+    if free > 1 { frame.rows.push("") }
+    let capacity = std.num.max(1, sub(free, 1))
+    let visible = std.num.min(layout.len(), std.num.min(maximum, capacity))
+    let extra = sub(capacity, visible)
+    let shown = std.num.min(s.editor.menu.len(), std.num.min(extra, 5))
+    let pending = std.num.min(s.queue.len(), std.num.min(extra - shown, 3))
+    for i in s.queue.len() - pending..s.queue.len() {
+        frame.rows.push(tint(ellipsis(s.queue[i].preview, width), s.colors.dim))
+    }
+    let first = std.num.min(s.viewport.editor_top, current)
+    first = std.num.max(first, sub(current + 1, visible))
+    first = std.num.min(first, layout.len() - visible)
+    s.viewport.editor_top = first
+    if borders > 0 { frame.rows.push(border(s, width, first, true)) }
+    for i in first..first + visible {
+        if i == current {
+            frame.cursor_row = frame.rows.len()
+            let col = cells(s.editor.doc.text[layout[i].start..s.editor.doc.cursor])
+            frame.cursor_column = std.num.min(pad + col, width - 1)
+        }
+        let inverse = i == current && !s.layout.hardware_cursor
+        let text = editor_row(s.editor.doc, layout[i], inverse, width - pad)
+        if s.fullscreen && text.is_empty() { frame.rows.push("") }
+        else if text.is_empty() { frame.rows.push(" ") }
+        else { frame.rows.push("$indent$text") }
+    }
+    if borders > 0 { frame.rows.push(border(s, width, layout.len() - first - visible, false)) }
+    let start = frame.rows.len()
+    menu_rows(mut frame.rows, s.editor, width - 2 * pad, shown, s.colors)
+    if pad > 0 {
+        for i in start..frame.rows.len() { frame.rows[i] = "$indent${frame.rows[i]}" }
+    }
+    if footer == 2 {
+        let path = if s.name.is_empty() { s.cwd.clone() } else { "${s.cwd} • ${s.name}" }
+        frame.rows.push(tint(ellipsis(path, width), s.colors.dim))
+    }
+    if footer > 0 { frame.rows.push(stats_line(s, width)) }
+    frame
+}

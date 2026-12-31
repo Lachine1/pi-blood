@@ -1,0 +1,525 @@
+// Reduce Pi session events into stable transcript cards. Provider deltas use
+// contentIndex; message snapshots and final tool results are authoritative.
+namespace piui
+
+priv struct Usage {
+    input: u64 = 0
+    output: u64 = 0
+    read: u64 = 0
+    write: u64 = 0
+    latest: u64 = 0
+    hit_rate: Option<u64> = .None
+    window: u64 = 0
+    cost_micros: u64 = 0
+}
+
+priv struct Part {
+    thinking: bool
+    text: str
+    slot: Option<u64> = .None
+}
+
+priv struct Card {
+    kind: str
+    text: str = ""
+    parts: Vec<Part> = []
+    id: str = ""
+    tool: str = ""
+    separated: bool = false
+    title: str = ""
+    // Keep unstyled segments, never parse ranges or delimiters out of paths.
+    target: str = ""
+    qualifier: str = ""
+    preview: str = ""
+    state: str = "pending"
+    slot: Option<u64> = .None
+    buffer: str = ""
+    duration_ms: Option<u64> = .None
+    columns: u64 = 0
+    expanded: bool = false
+    hidden: bool = false
+    light: bool = false
+    lines: Vec<str> = []
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(child) { return child.as_str() ?? "" }
+    ""
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(child) { return child.encode() == "true" }
+    false
+}
+
+// Keep untrusted numeric fields far enough below MAX for totals and ratios.
+priv const MAX_COUNT: u64 = 1000000000000
+
+priv fn count(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(child) { return std.num.min(child.as_u64() ?? 0, MAX_COUNT) }
+    0
+}
+
+priv fn slot_of(event: std.json.Value) -> Option<u64> {
+    if event.get_view("contentIndex") is .Some(slot) { return slot.as_u64() }
+    .None
+}
+
+priv fn usage(mut stats: Usage, data: std.json.Value) {
+    let input = count(data, "input")
+    let output = count(data, "output")
+    let read = count(data, "cacheRead")
+    let write = count(data, "cacheWrite")
+    stats.input = std.num.min(stats.input + input, MAX_COUNT)
+    stats.output = std.num.min(stats.output + output, MAX_COUNT)
+    stats.read = std.num.min(stats.read + read, MAX_COUNT)
+    stats.write = std.num.min(stats.write + write, MAX_COUNT)
+    let prompt = input + read + write
+    stats.hit_rate = if prompt > 0 { .Some(decimal_tenth(read.to_f64() / prompt.to_f64() * 100.0)) } else { .None }
+    stats.latest = count(data, "totalTokens")
+    if stats.latest == 0 { stats.latest = prompt + output }
+    if data.get_view("cost") is .Some(cost) {
+        if cost.get_view("total") is .Some(total) {
+            let amount = std.num.parse_f64(total.encode()) ?? 0.0
+            if amount > 0.0 && amount <= 1000000.0 {
+                stats.cost_micros = std.num.min(stats.cost_micros + (amount * 1000000.0 + 0.5).to_u64(), MAX_COUNT)
+            }
+        }
+    }
+}
+
+priv fn content(v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) { return text }
+    let .Some(blocks) = v.get_view("content") else { return field(v, "text") }
+    if blocks.as_str() is .Some(text) { return text }
+    let out = ""
+    if blocks.is_array() {
+        for i in 0..blocks.len() {
+            if blocks.at_view(i) is .Some(item) {
+                match field(item, "type") {
+                    "text" => out.push(field(item, "text"))
+                    "image" => out.push("[image]")
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tool_title(mut card: Card, name: str, args: std.json.Value) {
+    if !name.is_empty() { card.tool = single_line(name) }
+    let path = single_line(field(args, "path"))
+    if path.is_empty() { path = single_line(field(args, "file_path")) }
+    let pattern = single_line(field(args, "pattern"))
+    let command = single_line(field(args, "command"))
+    if path.is_empty() && command.is_empty() && pattern.is_empty() && !card.title.is_empty() { return }
+    let title = card.tool.clone()
+    card.target = ""
+    card.qualifier = ""
+    let limit = count(args, "limit")
+    match card.tool {
+        "bash" => {
+            title = if command.is_empty() { "$ ..." } else { "$ $command" }
+            let seconds = count(args, "timeout")
+            if seconds > 0 { card.qualifier = " (timeout ${seconds}s)" }
+        }
+        "read" | "edit" | "write" | "ls" => {
+            if path.is_empty() { path = if card.tool == "ls" { "." } else { "..." } }
+            card.target = path
+            if card.tool == "write" { card.preview = clean(field(args, "content")) }
+            if card.tool == "ls" && limit > 0 { card.qualifier = " (limit $limit)" }
+            if card.tool == "read" {
+                let offset = count(args, "offset")
+                if offset > 0 || limit > 0 {
+                    let start = std.num.max(1, offset)
+                    card.qualifier = ":$start"
+                    if limit > 0 { card.qualifier.push("-${start + limit - 1}") }
+                }
+            }
+        }
+        "grep" | "find" => {
+            if path.is_empty() { path = "." }
+            let grep = card.tool == "grep"
+            card.target = if grep { "/$pattern/" } else { pattern }
+            card.qualifier = " in $path"
+            let glob = single_line(field(args, "glob"))
+            if grep && !glob.is_empty() { card.qualifier.push(" ($glob)") }
+            if limit > 0 { card.qualifier.push(if grep { " limit $limit" } else { " (limit $limit)" }) }
+        }
+        _ => { if title.is_empty() { title = "tool" } }
+    }
+    card.title = title
+}
+
+priv fn tool_card(mut s: Screen, id: str, name: str, args: std.json.Value, new_call: bool) -> u64 {
+    let i = s.transcript.len()
+    while i > 0 {
+        i -= 1
+        if new_call && s.transcript[i].kind == "assistant" { break }
+        if s.transcript[i].kind == "tool" && s.transcript[i].id == id {
+            if !name.is_empty() {
+                tool_title(mut s.transcript[i], name, args)
+                s.transcript[i].columns = 0
+            }
+            return i
+        }
+    }
+    let card = Card { kind: "tool", id: id.clone() }
+    tool_title(mut card, name, args)
+    let index = s.transcript.len()
+    s.transcript.push(card)
+    index
+}
+
+priv fn register_call(mut s: Screen, call: std.json.Value) {
+    let args = call.get("arguments") ?? .Null
+    let index = tool_card(mut s, field(call, "id"), field(call, "name"), args, true)
+    s.transcript[index].buffer = ""
+}
+
+priv fn record_time(mut card: Card, event: std.json.Value) {
+    if event.get_view("durationMs") is .Some(total) { card.duration_ms = total.as_u64() }
+}
+
+// The native shell emits chunks, while a Pi extension can report an entire
+// partialResult. Reconcile growing snapshots and retain a bounded live tail.
+priv fn partial_shell(mut card: Card, raw: str, snapshots: bool) -> str {
+    if (snapshots && raw.starts_with(card.buffer)) || raw.len() >= 65536 { card.buffer = raw.clone() }
+    else { card.buffer.push(raw) }
+    if card.buffer.len() > 65536 {
+        let start = card.buffer.floor_char_boundary(card.buffer.len() - 65536)
+        card.buffer = card.buffer[start..].clone()
+    }
+    clean(card.buffer)
+}
+
+priv fn tool_result(mut card: Card, result: std.json.Value, partial: bool, failed: bool) {
+    let raw = content(result)
+    let output = if partial && card.tool == "bash" { partial_shell(mut card, raw, true) } else { clean(raw) }
+    if !partial { card.buffer = "" }
+    if result.get_view("details") is .Some(details) {
+        let diff = clean(field(details, "diff"))
+        if !diff.is_empty() { card.preview = diff }
+        let full = single_line(field(details, "fullOutputPath"))
+        if !full.is_empty() && !output.contains(full) { output.push("\n[Full output: $full]") }
+    }
+    if !output.is_empty() || partial || result.get_view("content").is_some() { card.text = output }
+    card.state = if partial { "pending" } else if failed || flag(result, "isError") { "error" } else { "ok" }
+    card.columns = 0
+}
+
+priv fn observe_tool(mut s: Screen, event: std.json.Value, kind: str) {
+    if !field(event, "parentToolCallId").is_empty() { return }
+    let args = event.get("args") ?? .Null
+    let index = tool_card(mut s, field(event, "toolCallId"), field(event, "toolName"), args, kind == "tool_execution_start")
+    if kind == "tool_execution_start" {
+        s.transcript[index].buffer = ""
+        return
+    }
+    record_time(mut s.transcript[index], event)
+    let partial = kind == "tool_execution_update"
+    let key = if partial { "partialResult" } else { "result" }
+    if event.get_view(key) is .Some(result) {
+        tool_result(mut s.transcript[index], result, partial, flag(event, "isError"))
+    } else {
+        tool_result(mut s.transcript[index], event, partial, flag(event, "isError"))
+    }
+}
+
+priv fn assistant_card(mut s: Screen) -> u64 {
+    if s.assistant is .Some(i) { return i }
+    let index = s.transcript.len()
+    s.transcript.push(Card { kind: "assistant" })
+    s.assistant = .Some(index)
+    index
+}
+
+priv fn snapshot(mut s: Screen, index: u64, message: std.json.Value) -> bool {
+    let .Some(blocks) = message.get_view("content") else { return false }
+    let parts: Vec<Part> = []
+    let has_tool = false
+    if blocks.as_str() is .Some(text) {
+        if !text.is_empty() { parts.push(Part { text, thinking: false, slot: .Some(0) }) }
+    } else if blocks.is_array() {
+        for i in 0..blocks.len() {
+            if blocks.at_view(i) is .Some(block) {
+                match field(block, "type") {
+                    "text" => parts.push(Part { thinking: false, text: field(block, "text"), slot: .Some(i) })
+                    "thinking" => parts.push(Part { thinking: true, text: field(block, "thinking"), slot: .Some(i) })
+                    "toolCall" => {
+                        register_call(mut s, block)
+                        has_tool = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if parts.is_empty() && !has_tool { return false }
+    s.transcript[index].parts = parts
+    s.transcript[index].columns = 0
+    true
+}
+
+priv fn delta(mut s: Screen, event: std.json.Value) {
+    let kind = field(event, "type")
+    let index = assistant_card(mut s)
+    let slot = slot_of(event)
+    if kind == "toolcall_start" {
+        let tool = tool_card(mut s, field(event, "id"), field(event, "toolName"), .Null, true)
+        s.transcript[tool].slot = slot
+        s.transcript[tool].buffer = ""
+        return
+    }
+    if kind == "toolcall_delta" {
+        let i = s.transcript.len()
+        while i > index + 1 {
+            i -= 1
+            if s.transcript[i].kind != "tool" || s.transcript[i].slot != slot { continue }
+            // Only show known fields from a complete object; never echo a raw
+            // partial argument string, which can contain arbitrary JSON data.
+            if s.transcript[i].buffer.len() >= 1048576 { break }
+            s.transcript[i].buffer.push(field(event, "delta"))
+            if s.transcript[i].buffer.ends_with("}") {
+                let args = std.json.Value.parse(s.transcript[i].buffer) ?? .Null
+                if args.is_object() {
+                    tool_title(mut s.transcript[i], "", args)
+                    s.transcript[i].columns = 0
+                }
+            }
+            break
+        }
+        return
+    }
+    if kind == "toolcall_end" {
+        if event.get_view("toolCall") is .Some(call) { register_call(mut s, call) }
+        return
+    }
+    let thinking = kind.starts_with("thinking_")
+    if !thinking && !kind.starts_with("text_") { return }
+    let before = s.transcript[index].parts.len()
+    let part = before
+    if slot.is_some() {
+        for i in 0..before {
+            if s.transcript[index].parts[i].slot == slot && s.transcript[index].parts[i].thinking == thinking {
+                part = i
+                break
+            }
+        }
+    } else if before > 0 && !kind.ends_with("_start") && s.transcript[index].parts[before - 1].thinking == thinking {
+        part = before - 1
+    }
+    if part == before {
+        s.transcript[index].parts.push(Part { text: "", thinking, slot })
+    }
+    if kind.ends_with("_delta") {
+        s.transcript[index].parts[part].text.push(field(event, "delta"))
+    } else if kind.ends_with("_end") {
+        let text = field(event, "content")
+        if !text.is_empty() { s.transcript[index].parts[part].text = text }
+    }
+    s.transcript[index].columns = 0
+}
+
+priv fn finish_assistant(mut s: Screen, index: u64, message: std.json.Value) {
+    s.transcript[index].state = "complete"
+    if message.get_view("usage") is .Some(data) { usage(mut s.stats, data) }
+    if s.busy {
+        let model = single_line(field(message, "model"))
+        let level = single_line(field(message, "thinkingLevel"))
+        if !model.is_empty() && s.model != model && !s.model.ends_with("/$model") {
+            s.model = model
+            s.stats.window = count(message, "contextWindow")
+        }
+        if !level.is_empty() { s.thinking = level }
+    }
+    let stop = field(message, "stopReason")
+    let reason = clean(field(message, "errorMessage"))
+    let error = match stop {
+        "length" => "Response was truncated before completion."
+        "aborted" => if reason.is_empty() || reason == "Request was aborted" { "Operation aborted" } else { reason }
+        "error" => if reason.is_empty() { "Error: Unknown error" } else { "Error: $reason" }
+        _ => ""
+    }
+    if !error.is_empty() {
+        let applied = false
+        for i in index + 1..s.transcript.len() {
+            if s.transcript[i].kind == "tool" && s.transcript[i].state == "pending" {
+                s.transcript[i].text = error.clone()
+                s.transcript[i].state = "error"
+                s.transcript[i].columns = 0
+                applied = true
+            }
+        }
+        if !applied { s.transcript[index].text = error }
+    }
+    s.transcript[index].columns = 0
+    s.assistant = .None
+}
+
+// A user command has no tool call ID. Keep a separate card so model tools,
+// live output and past Bash entries can never overwrite one another.
+priv fn observe_bash(mut s: Screen, message: std.json.Value, start: bool) {
+    let title = "$ ${single_line(field(message, "command"))}"
+    if flag(message, "excludeFromContext") { title.push(" (local only)") }
+    if start {
+        s.live_bash = .Some(s.transcript.len())
+        s.status = "Running Bash"
+        s.transcript.push(Card { kind: "tool", tool: "bash", title })
+        return
+    }
+    let cancelled = flag(message, "cancelled")
+    let failed = cancelled || count(message, "exitCode") != 0
+    let text = clean(field(message, "output"))
+    let saved = single_line(field(message, "fullOutputPath"))
+    let problem = single_line(field(message, "fullOutputError"))
+    if !saved.is_empty() { text.push("\n[Full output: $saved]") }
+    else if !problem.is_empty() { text.push("\n[Could not save full output: $problem]") }
+    if cancelled { text.push("\n[Operation aborted]") }
+    else if failed { text.push("\n[Exit code: ${count(message, "exitCode")}]") }
+    let card = Card { kind: "tool", tool: "bash", title, text, state: if failed { "error" } else { "ok" } }
+    if s.live_bash.take() is .Some(index) { s.transcript[index] = card }
+    else { s.transcript.push(card) }
+}
+
+priv fn observe_message(mut s: Screen, message: std.json.Value, start: bool) {
+    match field(message, "role") {
+        "user" => {
+            if !start && s.user_started {
+                s.user_started = false
+                return
+            }
+            s.user_started = start
+            let text = clean(content(message))
+            remember(mut s.editor, text.trim())
+            let separated = s.transcript.len() > 1 || !s.welcome.warnings.is_empty()
+            s.transcript.push(Card { kind: "user", text, separated })
+        }
+        "assistant" => {
+            let index = assistant_card(mut s)
+            let _ = snapshot(mut s, index, message)
+            if !start { finish_assistant(mut s, index, message) }
+        }
+        "toolResult" => {
+            let index = tool_card(mut s, field(message, "toolCallId"), field(message, "toolName"), .Null, false)
+            record_time(mut s.transcript[index], message)
+            tool_result(mut s.transcript[index], message, false, flag(message, "isError"))
+        }
+        "bashExecution" => observe_bash(mut s, message, start)
+        "custom" => { if start && flag(message, "display") { notice(mut s, content(message)) } }
+        "compactionSummary" | "branchSummary" => notice(mut s, field(message, "summary"))
+        _ => {}
+    }
+}
+
+// The dock uses one line per message, never the editable multiline payload.
+priv struct Queued {
+    text: str
+    preview: str
+    follow: bool
+}
+
+priv fn add_queue(mut s: Screen, event: std.json.Value, key: str, label: str) {
+    if event.get_view(key) is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) {
+                let text = clean(item.as_str() ?? "")
+                let line = text.replace("\n", " ").trim()
+                if !line.is_empty() { s.queue.push(Queued { text, preview: "$label: $line", follow: key == "followUp" }) }
+            }
+        }
+    }
+}
+
+priv fn model_update(mut s: Screen, event: std.json.Value) {
+    if event.get_view("autoCompactionEnabled").is_some() { s.automatic = flag(event, "autoCompactionEnabled") }
+    let model = field(event, "model")
+    if model.is_empty() { model = field(event, "modelId") }
+    let width = count(event, "contextWindow")
+    if event.get_view("model") is .Some(data) && model.is_empty() {
+        model = field(data, "id")
+        width = count(data, "contextWindow")
+        s.supports_thinking = data.get_view("reasoning").is_none() || flag(data, "reasoning")
+    }
+    if !model.is_empty() {
+        s.model = single_line(model)
+        s.stats.window = width
+    }
+}
+
+/// Consume Pi session events. Unknown events and malformed JSON have no effect.
+pub fn observe(mut s: Screen, event: str) {
+    if s.closed { return }
+    let data = std.json.Value.parse(event) ?? .Null
+    let kind = field(data, "type")
+    match kind {
+        "agent_start" | "turn_start" => {
+            s.busy = true
+            s.status = "Working"
+            if kind == "agent_start" {
+                s.aborting = false
+                s.viewport.spinner = 0
+            }
+        }
+        "agent_end" | "agent_settled" => {
+            s.busy = false
+            s.aborting = false
+            s.assistant = .None
+            s.live_bash = .None
+            s.user_started = false
+            for card in mut s.transcript {
+                if card.kind == "tool" && card.state == "pending" {
+                    card.state = "error"
+                    if card.text.is_empty() { card.text = "Operation aborted" }
+                    card.columns = 0
+                }
+            }
+        }
+        "message_start" | "message_end" | "message" => {
+            if data.get_view("message") is .Some(message) { observe_message(mut s, message, kind == "message_start") }
+        }
+        "message_update" => {
+            let index = assistant_card(mut s)
+            if data.get_view("message") is .Some(message) {
+                if snapshot(mut s, index, message) { return }
+            }
+            if data.get_view("assistantMessageEvent") is .Some(update) { delta(mut s, update) }
+        }
+        "text_start" | "text_delta" | "text_end" | "thinking_start" | "thinking_delta" | "thinking_end" |
+        "toolcall_start" | "toolcall_delta" | "toolcall_end" => delta(mut s, data)
+        "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => observe_tool(mut s, data, kind)
+        "bash_execution_update" => {
+            if s.live_bash is .Some(index) {
+                let text = partial_shell(mut s.transcript[index], field(data, "delta"), false)
+                s.transcript[index].text = text
+                s.transcript[index].columns = 0
+            }
+        }
+        "queue_update" => {
+            s.queue.clear()
+            add_queue(mut s, data, "steering", "Steering")
+            add_queue(mut s, data, "followUp", "Follow-up")
+        }
+        "session_info_changed" => s.name = single_line(field(data, "name"))
+        "thinking_level_changed" => s.thinking = single_line(field(data, "level"))
+        "thinking_level_change" => s.thinking = single_line(field(data, "thinkingLevel"))
+        "model_change" | "model_changed" => model_update(mut s, data)
+        "auto_retry_start" => {
+            s.busy = true
+            s.status = "Retrying (${count(data, "attempt")}/${count(data, "maxAttempts")})... (escape to cancel)"
+        }
+        "compaction_start" => {
+            s.busy = true
+            s.status = "Compacting context... (escape to cancel)"
+        }
+        "auto_retry_end" | "compaction_end" => {
+            s.status = "Working"
+            s.busy = false
+            s.aborting = false
+        }
+        "error" => notice(mut s, "Error: ${field(data, "message")}")
+        "" => observe_message(mut s, data, false)
+        _ => {}
+    }
+}

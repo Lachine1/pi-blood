@@ -1,0 +1,42 @@
+namespace pimcp
+
+test "MCP tool names follow Pi's provider-safe length and raw-name hash" {
+    let raw = "long-long-long-long-long-long-long-long-long-long-long-long-long-long-long"
+    let name = provider_name("s", raw, "mcp__s__${sanitize(raw)}", false)
+    assert name.len() == 64
+    assert name.starts_with("mcp__s__long_long") && name.ends_with("_ce350fa4")
+    assert sanitize("get.item/v2") == "get_item_v2"
+}
+
+test "MCP wildcard matching respects anchors and disjoint literals" {
+    assert wildcard("echo*", "echo") && wildcard("*tool*", "a-tool-x")
+    assert wildcard("*to*l*", "a-tool-x") && !wildcard("abc*bc", "abc")
+    assert !wildcard("a*b", "xa-b") && !wildcard("a*b", "a-bc")
+}
+
+test "MCP rejects duplicate server namespaces; cwd resolves relative to the caller" {
+    let raw = r#"{"mcpServers":{"s-one":{"command":"peer","cwd":"tools"},"s_one":{"command":"duplicate"},"h":{"command":"private","exposure":"hidden"}}}"#
+    let cfg = parse_config(raw, "base")?
+    assert cfg.servers.len() == 1 && cfg.errors.len() == 1
+    assert cfg.servers[0].command.program == "peer"
+    assert cfg.servers[0].command.cwd == std.path.join_in(std.path.host_flavor(), "base", "tools")
+    assert cfg.servers[0].command.env == .Some([])
+}
+
+test "MCP schemas reject invalid nested property names, not examples or constants" {
+    let valid = std.json.Doc.parse(r#"{"properties":{"x.y":{"default":{"$op":true}}}}"#)?
+    assert declarable(valid.root())
+    let invalid = std.json.Doc.parse(r#"{"properties":{"x":{"anyOf":[{"properties":{"bad<":{}}}]}}}"#)?
+    assert !declarable(invalid.root())
+}
+
+test "MCP clips only the middle of UTF-8 model text and keeps images and raw details" {
+    let value = "begin${std.text.repeat("🙂", 7000)}end"
+    let doc = std.json.Doc.parse("{\"content\":[${piwire.text_block(value)},{\"type\":\"image\",\"data\":\"eA==\",\"mimeType\":\"image/png\"}]}")?
+    let res = to_result(doc.root())?
+    assert res.text.contains("chars truncated") && res.text.contains("begin") && res.text.ends_with("end")
+    assert res.text.len() < 21000 && res.details.contains(value)
+    let blocks = piwire.vector(res.content)
+    assert blocks.len() == 2 && piwire.field(blocks[0], "text") == res.text
+    assert piwire.field(blocks[1], "mimeType") == "image/png"
+}

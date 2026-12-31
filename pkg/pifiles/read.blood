@@ -1,0 +1,166 @@
+// Pi read.ts and truncateHead: count the entire stream but only retain the head
+// and up to one more code point, enough to distinguish a line ending at the cap.
+namespace pifiles
+
+priv const MAX_LINES: u64 = 2000
+priv const MAX_BYTES: u64 = 51200
+priv const CHUNK: u64 = 65536
+
+priv struct Selection {
+    priv line: u64 = 0
+    priv head: str = ""
+    priv total_bytes: u64 = 0
+    priv newlines: u64 = 0
+    priv last_lf: bool = false
+    priv first_bytes: u64 = 0
+}
+
+priv fn after_feeds(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        let lf = text.find_byte_in(at, text.len(), '\n')
+        if lf == text.len() { return lf }
+        at = lf + 1
+    }
+    at
+}
+
+priv fn select_chunk(mut s: Selection, text: str, start: u64, end: u64) {
+    let line = s.line
+    let feeds = std.bytes.count_byte(text, '\n')
+    s.line += feeds
+    if start >= end || line >= end || s.line < start { return }
+    let from = if line >= start { 0 } else { after_feeds(text, start - line) }
+    // Array.slice(start, end).join("\n") excludes the delimiter after the final selected line.
+    let until = if s.line < end { text.len() } else { after_feeds(text, end - line) - 1 }
+    if from >= until { return }
+    let selected: view str = text[from..until]
+    if line <= start { s.first_bytes += selected.find_byte_in(0, selected.len(), '\n') }
+    s.total_bytes += selected.len()
+    s.newlines += if from == 0 && until == text.len() { feeds } else { std.bytes.count_byte(selected, '\n') }
+    s.last_lf = selected.ends_with("\n")
+    if s.head.len() <= MAX_BYTES {
+        let keep = std.num.min(selected.len(), MAX_BYTES + 4 - s.head.len())
+        s.head.push(selected[..selected.floor_char_boundary(keep)])
+    }
+}
+
+// A negative Array.slice end is relative to the *file's* end. Count it with
+// positional reads so even this uncommon case needs no unbounded line buffer.
+priv fn negative_end(fd: std.os.Fd, size: u64, skip: u64, cancelled: () -> bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let lines: u64 = 1
+    let at: u64 = 0
+    while at < size {
+        check_stop(cancelled)?
+        buf.clear()
+        let count = std.sys.Fs.read_at(fd, at, std.num.min(CHUNK, size - at), mut buf)?
+        if count == 0 { break }
+        lines += std.bytes.count_byte(buf, '\n')
+        at += count
+    }
+    if lines > skip { lines - skip } else { 0 }
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    if bytes < 1048576 { return "${std.text.fmt_f64_fixed(bytes.to_f64() / 1024.0, 1)}KB" }
+    "${std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 1)}MB"
+}
+
+priv fn read_result(s: Selection, shown: str, start: f64, end: Option<f64>) -> piwire.ToolResult {
+    // split("\n") counts an empty final line, but truncateHead counts only non-terminator lines.
+    let file_lines = s.line + 1
+    let first = number_text(start + 1.0)
+    if start >= file_lines.to_f64() {
+        return piwire.tool_error("Offset $first is beyond end of file ($file_lines lines total)")
+    }
+    let total_lines = if s.last_lf || s.total_bytes == 0 { s.newlines } else { s.newlines + 1 }
+    if total_lines <= MAX_LINES && s.total_bytes <= MAX_BYTES {
+        if end is .Some(stop) && stop < file_lines.to_f64() {
+            let more = number_text(file_lines.to_f64() - stop)
+            let next = number_text(stop + 1.0)
+            return piwire.ToolResult { text: "${s.head}\n\n[$more more lines in file. Use offset=$next to continue.]" }
+        }
+        return piwire.ToolResult { text: s.head.clone() }
+    }
+    let by = "lines"
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while count < total_lines && count < MAX_LINES {
+        let lf = s.head.find_byte_in(at, s.head.len(), '\n')
+        if lf > MAX_BYTES {
+            by = "bytes"
+            break
+        }
+        count += 1
+        bytes = lf
+        if lf == s.head.len() { break }
+        at = lf + 1
+    }
+    let content: view str = s.head[..bytes]
+    let too_long = s.first_bytes > MAX_BYTES
+    let details = "{\"truncation\":{\"content\":${piwire.quote(content)},\"truncated\":true,\"truncatedBy\":\"$by\",\"totalLines\":$total_lines,\"totalBytes\":${s.total_bytes},\"outputLines\":$count,\"outputBytes\":$bytes,\"lastLinePartial\":false,\"firstLineExceedsLimit\":$too_long,\"maxLines\":$MAX_LINES,\"maxBytes\":$MAX_BYTES}}"
+    if too_long {
+        let text = "[Line $first is ${size_text(s.first_bytes)}, exceeds ${size_text(MAX_BYTES)} limit. Use bash: sed -n '${first}p' $shown | head -c $MAX_BYTES]"
+        return piwire.ToolResult { text, details }
+    }
+    let last = number_text(start + count.to_f64())
+    let next = number_text(start + count.to_f64() + 1.0)
+    let notice = if by == "lines" { "" } else { " (${size_text(MAX_BYTES)} limit)" }
+    let text = "$content\n\n[Showing lines $first-$last of $file_lines$notice. Use offset=$next to continue.]"
+    piwire.ToolResult { text, details }
+}
+
+priv fn read_stream(fd: std.os.Fd, shown: str, offset: f64, limit: Option<f64>, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    check_stop(cancelled)?
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind is .Dir { fail std.sys.io(.IsDir, shown) }
+    let start: f64 = if offset > 1.0 { offset - 1.0 } else { 0.0 }
+    let end: Option<f64> = if limit is .Some(n) { .Some(start + n) } else { .None }
+    let last = if end is .Some(n) {
+        if n <= -1.0 { negative_end(fd, stat.len, (-n).to_u64(), cancelled)? } else { n.to_u64() }
+    } else { std.u64.MAX }
+    let s = Selection {}
+    let buf = std.bytes.Bytes.with_capacity(CHUNK + 4)
+    // A growing regular file ends at its size when opened. A file reporting size 0
+    // (including virtual files) is read until EOF.
+    let left = if stat.kind is .File && stat.len > 0 { stat.len } else { std.u64.MAX }
+    let first = true
+    loop {
+        check_stop(cancelled)?
+        let count = std.sys.Fs.read_some_max(fd, mut buf, std.num.min(left, CHUNK))?
+        left -= count
+        if first {
+            first = false
+            let mime = image_mime(buf.view_of()[..std.num.min(4100, buf.len())])
+            if !mime.is_empty() { return image_result(fd, shown, mime, move buf, left, cancelled)? }
+        }
+        let done = count == 0 || left == 0
+        // Decode maximal ill-formed subsequences like Buffer.toString. A trailing
+        // incomplete code point (at most three bytes) waits for the next read.
+        let cut = if done { buf.len() } else { std.bytes.utf8_safe_prefix_len(buf, buf.len()) }
+        let text = std.text.from_utf8_lossy(buf.view_of()[..cut])
+        select_chunk(mut s, text, start.to_u64(), last)
+        if done { break }
+        if cut == buf.len() {
+            buf.clear()
+        } else {
+            let tail = buf.view_of()[cut..].to_vec()
+            buf.clear()
+            buf.push_bytes(tail)
+        }
+    }
+    check_stop(cancelled)?
+    read_result(s, shown, start, end)
+}
+
+priv fn read_file(path: FilePath, offset: f64, limit: Option<f64>, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path.absolute, .ReadNonBlock) catch { e => fail file_problem(path, "access", e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    read_stream(fd, path.shown, offset, limit, cancelled) catch {
+        std.sys.IoError { kind, .. } => fail file_problem(path, "read", kind)
+        _ => ?
+    }
+}

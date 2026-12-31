@@ -1,0 +1,102 @@
+// Model-facing content follows Pi's protocol/content.ts and output-limit.ts.
+// No temporary files: preserve the MCP result, including structuredContent, in details.
+namespace pimcp
+
+priv const TEXT_LIMIT: u64 = 20480
+
+priv struct Content {
+    blocks: Vec<str> = []
+    text: Vec<str> = []
+    images: Vec<str> = []
+}
+
+priv fn add_text(mut out: Content, value: str) {
+    out.blocks.push(piwire.text_block(value))
+    out.text.push(value.clone())
+}
+
+priv fn add_image(mut out: Content, mime: str, data: str) fails { Fault } {
+    if !mime.starts_with("image/") || data.is_empty() { fail problem("invalid MCP image") }
+    let image = "{\"type\":\"image\",\"data\":${piwire.quote(data)},\"mimeType\":${piwire.quote(mime)}}"
+    out.blocks.push(image.clone())
+    out.images.push(image)
+}
+
+priv fn add_resource(mut out: Content, resource: std.json.DocNode) fails { Fault } {
+    if resource.get("text") is .Some(t) && t.is_str() {
+        add_text(mut out, t.as_str() ?? "")
+        return
+    }
+    let mime = string_field(resource, "mimeType")
+    let blob = string_field(resource, "blob")
+    if mime.starts_with("image/") {
+        add_image(mut out, mime, blob)?
+    } else if mime.starts_with("text/") || mime == "application/json" || mime.ends_with("+json") || mime.ends_with("+xml") {
+        let bytes = std.enc.base64_decode_vec(blob, .Standard) catch {
+            std.Malformed { .. } => fail problem("invalid base64 MCP resource")
+        }
+        add_text(mut out, std.text.from_utf8_lossy(bytes))
+    } else {
+        let uri = string_field(resource, "uri")
+        let kind = if mime.is_empty() { "unknown type" } else { mime }
+        add_text(mut out, "[binary resource $uri ($kind) omitted]")
+    }
+}
+
+priv fn add_block(mut out: Content, block: std.json.DocNode) fails { Fault } {
+    let kind = string_field(block, "type")
+    match kind {
+        "text" => {
+            let .Some(value) = block.get("text") else { fail problem("missing text in MCP block") }
+            let .Some(text) = value.as_str() else { fail problem("invalid MCP text block") }
+            add_text(mut out, text)
+        }
+        "image" => add_image(mut out, string_field(block, "mimeType"), string_field(block, "data"))?
+        "resource" => {
+            let .Some(resource) = block.get("resource") else { fail problem("missing MCP resource") }
+            add_resource(mut out, resource)?
+        }
+        "resource_link" => add_text(mut out, "${string_field(block, "name")}: ${string_field(block, "uri")}")
+        "audio" => add_text(mut out, "[audio ${string_field(block, "mimeType")} omitted]")
+        "" => fail problem("missing type in MCP content block")
+        _ => add_text(mut out, "[unsupported MCP content $kind]")
+    }
+}
+
+priv fn clipped(text: str) -> str {
+    let head = text.floor_char_boundary(TEXT_LIMIT / 2)
+    let tail = text.len() - TEXT_LIMIT / 2
+    while tail < text.len() && !text.is_char_boundary(tail) { tail += 1 }
+    let removed = std.text.char_count(text[head..tail])
+    let lines = std.bytes.count_byte(text, '\n')
+    if !text.ends_with("\n") { lines += 1 }
+    let tokens = (text.len() + 3) / 4
+    "Warning: truncated output (original token count: $tokens)\nTotal output lines: $lines\n\n${text[..head]}…$removed chars truncated…${text[tail..]}"
+}
+
+priv fn to_result(result: std.json.DocNode) -> piwire.ToolResult fails { Fault } {
+    let out = Content {}
+    if result.get("content") is .Some(content) {
+        if !content.is_array() || content.len() > 4096 { fail problem("invalid or oversized MCP content array") }
+        let items = content.elems()
+        while items.next(content) is .Some(item) { add_block(mut out, item)? }
+    }
+    if out.blocks.is_empty() && result.get("structuredContent") is .Some(data) {
+        let compact = data.encode()
+        let pretty = std.json.format_pretty_with(compact, std.json.PrettyOptions { max_output: MAX_LINE }) ?? compact
+        add_text(mut out, pretty)
+    }
+    let is_error = false
+    if result.get("isError") is .Some(flag) {
+        if !flag.is_bool() { fail problem("invalid MCP isError flag") }
+        is_error = flag.as_bool() ?? false
+    }
+    let text = std.text.join(out.text, "\n")
+    if text.len() > TEXT_LIMIT {
+        text = clipped(text)
+        out.blocks.clear()
+        out.blocks.push(piwire.text_block(text))
+        for image in out.images { out.blocks.push(image.clone()) }
+    }
+    piwire.ToolResult { text, is_error, details: result.encode(), content: piwire.array(out.blocks) }
+}

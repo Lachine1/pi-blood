@@ -1,0 +1,185 @@
+// The application owns the terminal, clocks, scheduling and command dispatch. A
+// Screen only transforms UTF-8 and Pi events into editor actions and ANSI diffs.
+namespace piui
+
+// Only names and paths actually loaded by the caller belong here. No UI path
+// opens resource files or reads settings from the current project.
+pub struct Startup {
+    pub quiet: str = "none"
+    pub verbose: bool = false
+    pub context: Vec<str> = []
+    pub skills: Vec<str> = []
+    pub prompts: Vec<str> = []
+    pub extensions: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(Copy)
+pub struct Layout {
+    pub hardware_cursor: bool = false
+    pub editor_padding: u64 = 0
+    pub output_padding: u64 = 1
+    pub hide_thinking: bool = false
+}
+
+pub struct Screen {
+    priv cwd: str
+    priv model: str
+    priv fullscreen: bool
+    priv colors: Palette = Palette {}
+    priv welcome: Startup = Startup {}
+    priv layout: Layout = Layout {}
+    priv name: str = ""
+    priv thinking: str = ""
+    priv supports_thinking: bool = true
+    priv automatic: bool = false
+    priv stats: Usage = Usage {}
+    priv editor: Editor = Editor {}
+    priv input: Input = Input {}
+    priv transcript: Vec<Card> = []
+    priv assistant: Option<u64> = .None
+    priv live_bash: Option<u64> = .None
+    priv user_started: bool = false
+    priv busy: bool = false
+    priv aborting: bool = false
+    priv status: str = "Working"
+    priv queue: Vec<Queued> = []
+    priv expanded: bool = false
+    priv hide_thinking: bool = false
+    priv viewport: Viewport = Viewport {}
+    priv closed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum MainBuffer {
+    Shared
+    Reflow
+    Exclusive
+}
+
+priv struct Viewport {
+    width: u64 = 80
+    height: u64 = 24
+    frame: Vec<str> = []
+    cursor_row: u64 = 0
+    cursor_column: u64 = 0
+    editor_top: u64 = 0
+    // None follows the newest output; Some keeps the visible top row pinned.
+    top: Option<u64> = .None
+    page_height: u64 = 1
+    content_height: u64 = 0
+    // Absolute transcript row at frame[0] in the regular buffer. Never assume
+    // terminal-owned lines that scrolled away are still addressable via CSI.
+    first: u64 = 0
+    measured_y: Option<u64> = .None
+    measuring: bool = false
+    spinner: u64 = 0
+    // The host can prove that a standalone pane was empty at launch. A
+    // regular interactive shell is never presumed to own its scrollback.
+    buffer: MainBuffer = .Shared
+}
+
+pub fn init(cwd: str, model: str, mode: str) -> Screen {
+    Screen {
+        cwd: single_line(cwd)
+        model: single_line(model)
+        fullscreen: mode != "regular"
+        transcript: [Card { kind: "header" }]
+    }
+}
+
+/// Change conversations, not terminals. The caller owns the unread portion
+/// of the burst. Keep terminal framing, never a draft, paste marker, history
+/// item or kill buffer from the session we just left.
+pub fn reset_session(mut s: Screen, cwd: str, model: str) {
+    if s.closed { return }
+    let mode = if s.fullscreen { "fullscreen" } else { "regular" }
+    let previous = std.mem.replace(mut s, init(cwd, model, mode))
+    s.colors = previous.colors
+    s.layout = previous.layout
+    s.hide_thinking = previous.hide_thinking
+    s.input = previous.input
+    s.input.armed = .Ignore
+    s.input.armed_ms = 0
+    // draw() diffs against the real screen. close() also needs its last frame
+    // to release bracketed paste and the hidden cursor if no draw follows.
+    s.viewport = Viewport {
+        width: previous.viewport.width, height: previous.viewport.height,
+        cursor_row: previous.viewport.cursor_row, cursor_column: previous.viewport.cursor_column,
+        buffer: previous.viewport.buffer,
+        measured_y: previous.viewport.measured_y, measuring: previous.viewport.measuring,
+        frame: previous.viewport.frame
+    }
+}
+
+/// Switch between Pi's built-in dark (default) and light themes. Ignore other
+/// names. Retain the last frame so the next draw only replaces changed rows.
+pub fn set_theme(mut s: Screen, theme: str) {
+    if s.closed || (theme != "dark" && theme != "light") { return }
+    let light = theme == "light"
+    if light == s.colors.light { return }
+    s.colors = palette(light, s.colors.indexed)
+}
+
+/// Set once before the first frame. Subsequent conversations share the same
+/// physical terminal; /new must not promote a shell into an exclusive pane.
+pub fn set_terminal(mut s: Screen, indexed: bool, buffer: MainBuffer, layout: Layout = Layout {}) {
+    if s.closed || !s.viewport.frame.is_empty() { return }
+    s.colors = palette(s.colors.light, indexed)
+    s.viewport.buffer = buffer
+    s.layout = layout
+    s.layout.editor_padding = std.num.min(layout.editor_padding, 3)
+    s.layout.output_padding = std.num.min(layout.output_padding, 1)
+    s.hide_thinking = layout.hide_thinking
+}
+
+/// A report locates a shared main buffer, never grants ownership of it.
+pub fn request_cursor(mut s: Screen) -> bool {
+    if s.closed || s.fullscreen || s.viewport.buffer != .Reflow || s.viewport.frame.is_empty() ||
+        s.input.pasting || !s.input.pending.is_empty() || s.viewport.measuring { return false }
+    s.viewport.measuring = true
+    true
+}
+
+pub fn awaiting_cursor(s: Screen) -> bool { s.viewport.measuring }
+
+pub fn set_startup(mut s: Screen, move info: Startup) {
+    if s.closed { return }
+    s.welcome = info
+    if !s.transcript.is_empty() && s.transcript[0].kind == "header" { s.transcript[0].columns = 0 }
+}
+
+// Consecutive visibility toggles replace a single transient status. Keep
+// unrelated notices and real transcript events as independent cards.
+priv fn status_message(mut s: Screen, text: str) {
+    let count = s.transcript.len()
+    let card = Card { kind: "status", text: single_line(text) }
+    if count > 0 && s.transcript[count - 1].kind == "status" { s.transcript[count - 1] = card }
+    else { s.transcript.push(card) }
+}
+
+pub fn notice(mut s: Screen, text: str) {
+    if !s.closed && !text.is_empty() {
+        s.transcript.push(Card { kind: "notice", text: clean(text) })
+    }
+}
+
+/// Release modes acquired by draw. The caller, not piui, leaves the alternate buffer.
+pub fn close(mut s: Screen) -> str {
+    if s.closed { return "" }
+    s.closed = true
+    s.input = Input {}
+    s.editor = Editor {}
+    s.queue.clear()
+    s.transcript.clear()
+    let rows = s.viewport.frame.len()
+    if rows == 0 { return "" }
+    let out = "\x1b[0m\x1b[?2004l\x1b[?25h"
+    if !s.fullscreen {
+        let below = sub(rows, s.viewport.cursor_row + 1)
+        if below > 0 { out.push("\x1b[${below}B") }
+        out.push("\r\n")
+    }
+    s.viewport.frame.clear()
+    out
+}

@@ -1,0 +1,28 @@
+namespace piai
+
+test "historical blocked arguments serialize without becoming executable again" {
+    for raw in ["null", "false", "42", "[]", "\"oops\""] {
+        let req = piwire.Request { model: "mini", messages: [
+            r#"{"role":"user","content":"hi"}"#,
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"read\",\"arguments\":$raw}]}",
+            r#"{"role":"toolResult","toolCallId":"t1","toolName":"read","content":[{"type":"text","text":"Invalid tool arguments"}],"isError":true}"#
+        ] }
+        let body = request_body(req)
+        assert !body.is_empty()
+        let messages = std.json.Value.parse(body)?.get("messages")?
+        let call = messages.at(1)?.get("tool_calls")?.at(0)?
+        assert call.get("function")?.get("arguments")?.as_str() == .Some(raw.clone())
+        assert messages.at(2)?.get("role")?.as_str() == .Some("tool")
+    }
+}
+
+test "OpenRouter native and normalized stop reasons can arrive on separate frames" {
+    let native = r#"{"choices":[{"native_finish_reason":"MALFORMED_RESPONSE"}]}"#
+    let done = r#"{"choices":[{"finish_reason":"stop"}]}"#
+    for frames in [[native.clone(), done.clone()], [done.clone(), native.clone()]] {
+        let s = Chat { provider: "openrouter" }
+        for frame in frames { let _ = read_chunk(mut s, "", frame, { _ => () }) }
+        let out = finish_chat(s, false, "", { _ => () })
+        assert out.stop == "error" && out.error.contains("MALFORMED_RESPONSE")
+    }
+}

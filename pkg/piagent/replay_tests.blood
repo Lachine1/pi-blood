@@ -1,0 +1,55 @@
+namespace piagent
+
+test "replay all previous tool patches; object removals survive provider restart" {
+    let prior: Vec<str> = [
+        r#"{"role":"system","toolsAdded":[{"name":"write"},{"name":"read"}]}"#,
+        r#"{"role":"system","toolsAdded":[{"name":"edit"}],"toolsRemoved":[{"name":"read"}]}"#
+    ]
+    let a = new(piwire.Options {}, [r#"{"name":"edit"}"#], prior)
+    start(mut a, "hi", 1)
+    let patch = a.messages[2].clone()
+    assert piwire.raw(patch, "toolsRemoved") == r#"[{"name":"write"}]"#
+    assert piwire.raw(patch, "toolsAdded").is_empty()
+    accept(mut a, piwire.Answer { text: "ok" }, 2)
+    let n = a.messages.len()
+    start(mut a, "hi again", 3)
+    assert piwire.role(a.messages[n]) == .User
+}
+
+test "replacing a declaration removes the same name then adds the new definition" {
+    let a = new(piwire.Options {}, [r#"{"name":"read","description":"changed"}"#], [r#"{"role":"system","toolsAdded":[{"name":"read"}]}"#])
+    start(mut a, "hi", 1)
+    assert piwire.raw(a.messages[1], "toolsRemoved") == r#"[{"name":"read"}]"#
+    assert piwire.raw(a.messages[1], "toolsAdded") == r#"[{"name":"read","description":"changed"}]"#
+}
+
+test "steering queued while idle joins the first request before follow-ups" {
+    let a = new(piwire.Options {}, [], [])
+    enqueue(mut a, "before", false)
+    enqueue(mut a, "next", false)
+    enqueue(mut a, "last", true)
+    start(mut a, "first", 1)
+    assert a.messages.len() == 3
+    assert piwire.text(a.messages[1]) == "first"
+    assert piwire.text(a.messages[2]) == "before"
+    assert a.steering == ["next"] && a.follow == ["last"]
+}
+
+test "non-object arguments remain visible; denied calls do not report durations" {
+    for args in ["null", "[]", "false", "42", "\"hello\""] {
+        let a = new(piwire.Options {}, [r#"{"name":"read"}"#], [])
+        let c = piwire.Call { name: "read", id: "bad", args: args.clone() }
+        start(mut a, "test", 1)
+        accept(mut a, piwire.Answer { calls: [c], stop: "toolUse" }, 2)
+        assert !can_run(a, 0)
+        finish_tools(mut a, 3)
+        let blocks = piwire.vector(piwire.raw(a.messages[2], "content"))
+        assert piwire.raw(blocks[0], "arguments") == args
+        assert piwire.raw(a.messages[3], "durationMs").is_empty()
+        for item in take(mut a) {
+            if piwire.field(item.event, "type") == "tool_execution_end" {
+                assert piwire.raw(item.event, "durationMs").is_empty()
+            }
+        }
+    }
+}

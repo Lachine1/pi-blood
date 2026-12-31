@@ -1,0 +1,23 @@
+namespace pi
+
+test "model request projects custom, branch, compaction, user Bash and hidden (!!) messages" {
+    let items: Vec<str> = [
+        r#"{"role":"custom","content":"unpacked"}"#,
+        r#"{"role":"branchSummary","summary":"branch"}"#,
+        r#"{"role":"compactionSummary","summary":"prior turns"}"#,
+        r#"{"role":"bashExecution","command":"pwd","output":"/project","exitCode":0}"#,
+        r#"{"role":"bashExecution","excludeFromContext":true,"output":"hidden"}"#
+    ]
+    let context = for_provider(items)
+    assert context.len() == 4
+    assert piwire.text(context[0]) == "unpacked"
+    assert piwire.text(context[1]).contains("branch</summary>")
+    assert piwire.text(context[2]).contains("prior turns\n</summary>")
+    assert piwire.text(context[3]).contains("/project")
+}
+
+test "model view ignores unknown events and leaves tool content intact" {
+    let tool = r#"{"role":"toolResult","toolCallId":"t","content":[],"details":{"extra":null}}"#
+    let out = for_provider([r#"{"role":"unrecognized"}"#, tool.clone()])
+    assert out == [tool]
+}

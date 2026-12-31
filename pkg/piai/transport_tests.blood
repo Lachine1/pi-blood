@@ -1,0 +1,155 @@
+// Real libcurl against disposable IPv4 loopback sockets. No process, external
+// service, or environment credentials are needed to run this test suite.
+namespace piai
+
+priv fn read_post(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 65_536 {
+        if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { break }
+        let msg = bytes.to_str() ?? ""
+        let split = msg.find("\r\n\r\n") ?? msg.len()
+        if split == msg.len() { continue }
+        for line in msg[..split].lines() {
+            if line.starts_with("Content-Length: ") {
+                let size = std.num.parse_u64(line[16..].trim()) ?? 0
+                if msg.len() - split - 4 >= size { return msg }
+            }
+        }
+    }
+    ""
+}
+
+priv fn reply(listener: std.os.Fd, response: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let request = read_post(client)?
+    std.sys.Net.send(client, response)?
+    request
+}
+
+test "transport: https only by default; literal loopback is the only cleartext exception" {
+    assert checked_url("https://api.example.test/v1/chat/completions", false) == "https://api.example.test/v1/chat/completions"
+    assert checked_url("http://127.0.0.1:8080/v1", false).is_empty()
+    for good in ["http://127.0.0.1:8080/v1", "http://[::1]:8000/v1", "http://localhost:8888/v1"] {
+        assert !checked_url(good, true).is_empty()
+    }
+    for bad in ["file:///log", "ftp://127.0.0.1", "http://host.invalid/", "http://127.0.0.1@host.invalid/v1", "http://127.0.0.1.evil/v1", "http://localhost./", "http://127.1/", "http://2130706433/", "http://127.0.0.1\\@host.invalid", "https://key@invalid/v1", "https://x\0.invalid/", "https://x/\r\nnew", "http://[::1].invalid/v1", "http://127.0.0.1:0/", "http://127.0.0.1/?api_key=no", "https://x.invalid/#fragment"] {
+        assert checked_url(bad, true).is_empty()
+    }
+}
+
+test "transport: header injection and forbidden framing headers rejected before connecting" {
+    provide { Curl, std.sys.Clock.Fixed } {
+        let req = piwire.Request { model: "mini", base_url: "http://127.0.0.1:1/v1", api_key: "dummy\r\nInjected: value", retries: 0 }
+        let a = complete(req, { => false }, { _ => () })
+        assert a.stop == "error" && a.error.contains("header") && !a.error.contains("dummy")
+        let b = complete(req, { => true }, { _ => () })
+        assert b.stop == "aborted" && b.calls.is_empty()
+        let raw = Post { url: "http://127.0.0.1:1/x", body: "{}", allow_loopback_http: true, headers: [Header { name: "Host", value: "other" }] }
+        let c = post(raw, { => false }, { _ => true })
+        assert c.error.contains("header") && c.status == 0
+    }
+}
+
+@timeout(ms: 8000)
+test "transport: loopback receives a real authenticated POST and sees the first delta before EOF" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let first = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move first)
+        let req = piwire.Request {
+            model: "mini", base_url: "http://127.0.0.1:$port/v1/", api_key: "loopback-only", timeout_ms: 4000, retries: 0,
+            messages: [r#"{"role":"user","content":"hi"}"#]
+        }
+        scope {
+            let task = fork {
+                complete(req, { => false }) { e =>
+                    if piwire.field(e, "delta") == "hé" { first.notify_all() }
+                }
+            }
+            let fd = std.sys.Net.accept(listener) catch { e => {
+                std.tasks.Task.cancel(move task)
+                fail e
+            } }
+            defer std.sys.Net.close_quiet(move fd)
+            let received = read_post(fd) ?? ""
+            let start = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ready\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hé\"}}]}\r\n\r\n")
+            let streamed = first.wait_timeout(1_000_000_000)
+            let end = try std.sys.Net.send(fd, "data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            // Intentionally keep the connection open. DONE terminates consumption.
+            let answer = std.tasks.Task.join_ok(move task)
+            assert start.is_ok() && end.is_ok()
+            assert streamed && answer.stop == "stop" && answer.text == "hé!"
+            assert received.starts_with("POST /v1/chat/completions HTTP/")
+            assert received.contains("Authorization: Bearer loopback-only\r\n")
+            assert received.contains("Content-Type: application/json\r\n")
+            let body = received.split("\r\n\r\n")[1].clone()
+            assert !body.contains("loopback-only") && piwire.field(body, "model") == "mini" && piwire.flag(body, "stream")
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "transport: retry 429 before any output, never forward error body or follow a redirect" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = piwire.Request { model: "example", base_url: "http://127.0.0.1:$port/v1", api_key: "loopback-only", retries: 1, timeout_ms: 1500 }
+        scope {
+            let task = fork { complete(req, { => false }, { _ => () }) }
+            let one = reply(listener, "HTTP/1.1 429 Too Many Requests\r\nRetry-After-Ms: 5\r\nConnection: close\r\n\r\nloopback-only") ?? ""
+            let two = reply(listener, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"end\"}]}") ?? ""
+            let answer = std.tasks.Task.join_ok(move task)
+            assert !one.is_empty() && !two.is_empty() && answer.stop == "stop" && answer.text == "ok"
+        }
+        scope {
+            let task = fork { complete(req, { => false }, { _ => () }) }
+            let one = reply(listener, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:$port/forbidden\r\nConnection: close\r\n\r\nloopback-only") ?? ""
+            let answer = std.tasks.Task.join_ok(move task)
+            assert !one.is_empty() && answer.stop == "error" && answer.error.contains("307")
+            assert !answer.error.contains("loopback-only") && answer.text.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "transport: cancellation interrupts a stalled request; timeout is not an abort" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = piwire.Request { model: "example", base_url: "http://127.0.0.1:$port", retries: 0, timeout_ms: 2000 }
+        let start = std.sys.Clock.now()
+        let answer = complete(req, { => std.sys.Clock.now() - start > 70_000_000 }, { _ => () })
+        assert answer.stop == "aborted" && std.sys.Clock.now() - start < 1_000_000_000
+        req.timeout_ms = 60
+        let timeout = complete(req, { => false }, { _ => () })
+        assert timeout.stop == "error" && timeout.error.contains("timed out")
+    }
+}
+
+@timeout(ms: 8000)
+test "transport: refuse excessive retry delays and never retry after a streamed byte" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = piwire.Request { model: "mini", base_url: "http://127.0.0.1:$port", retries: 1, timeout_ms: 1200 }
+        scope {
+            let task = fork { complete(req, { => false }, { _ => () }) }
+            let received = reply(listener, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 277403\r\nContent-Length: 0\r\n\r\n") ?? ""
+            let answer = std.tasks.Task.join_ok(move task)
+            assert !received.is_empty() && answer.stop == "error" && answer.error.contains("retry delay")
+        }
+        scope {
+            let task = fork { complete(req, { => false }, { _ => () }) }
+            let received = reply(listener, "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"interrupted\"}}]}\n\n") ?? ""
+            let answer = std.tasks.Task.join_ok(move task)
+            assert !received.is_empty() && answer.stop == "error" && answer.text == "interrupted"
+            assert answer.error.contains("interrupted")
+        }
+    }
+}

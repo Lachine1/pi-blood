@@ -1,0 +1,19 @@
+namespace piui
+
+test "Pi collapsed read only shows file path, not the first page of a successful file" {
+    let ui = init("/work", "offline", "fullscreen")
+    observe(mut ui, r#"{"type":"tool_execution_start","toolName":"read","toolCallId":"c","args":{"path":"note.txt"}}"#)
+    observe(mut ui, r#"{"type":"tool_execution_end","toolName":"read","toolCallId":"c","isError":false,"result":{"content":[{"type":"text","text":"file-body"}]}}"#)
+    let frame = draw(mut ui, 90, 38)
+    assert frame.contains("note.txt") && !frame.contains("file-body")
+    let _ = feed(mut ui,"\x0f")
+    assert draw(mut ui, 90, 38).contains("file-body")
+}
+
+test "window footer and automatic compaction indicator respect the active model" {
+    let ui = init("/work", "offline", "fullscreen")
+    observe(mut ui, r#"{"type":"thinking_level_changed","level":"off"}"#)
+    observe(mut ui, r#"{"type":"model_changed","model":{"id":"offline","contextWindow":128000,"reasoning":false},"autoCompactionEnabled":true}"#)
+    let frame = draw(mut ui, 96, 28)
+    assert frame.contains("0.0%/128k (auto)") && frame.contains("offline") && !frame.contains("thinking off")
+}

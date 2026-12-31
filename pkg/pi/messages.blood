@@ -1,0 +1,44 @@
+// packages/coding-agent/src/core/messages.ts. Preserve custom entries on disk, but only
+// send the model the projected conversation. An excluded user command must remain local.
+namespace pi
+
+priv fn bash_text(msg: str) -> str {
+    let command = piwire.field(msg, "command")
+    let stdout = piwire.field(msg, "output")
+    let text = "Ran `$command`\n"
+    if stdout.is_empty() { text.push("(no output)") }
+    else { text.push("```\n$stdout\n```") }
+    let code = piwire.raw(msg, "exitCode")
+    if piwire.flag(msg, "cancelled") { text.push("\n\n(command cancelled)") }
+    else if !code.is_empty() && code != "null" && code != "0" { text.push("\n\nCommand exited with code $code") }
+    if piwire.flag(msg, "truncated") {
+        let full = piwire.field(msg, "fullOutputPath")
+        let err = piwire.field(msg, "fullOutputError")
+        let note = if !full.is_empty() { ". Full output: $full" } else if !err.is_empty() { ". Could not save the full output: $err" } else { "" }
+        text.push("\n\n[Output truncated$note]")
+    }
+    text
+}
+
+priv fn for_provider(messages: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for msg in messages {
+        let role = piwire.field(msg, "role")
+        if role is "system" | "user" | "assistant" | "toolResult" {
+            out.push(msg.clone())
+            continue
+        }
+        let text = match role {
+            "bashExecution" if !piwire.flag(msg, "excludeFromContext") => bash_text(msg)
+            "branchSummary" => "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n${piwire.field(msg, "summary")}</summary>"
+            "compactionSummary" => "The conversation history before this point was compacted into the following summary:\n\n<summary>\n${piwire.field(msg, "summary")}\n</summary>"
+            "custom" => piwire.text(msg)
+            _ => continue
+        }
+        let raw = if role == "custom" { piwire.raw(msg, "content") } else { "" }
+        let content = if raw.starts_with("[") { raw } else { "[${piwire.text_block(text)}]" }
+        let timestamp = std.num.parse_u64(piwire.raw(msg, "timestamp")) ?? 0
+        out.push("{\"role\":\"user\",\"content\":$content,\"timestamp\":$timestamp}")
+    }
+    out
+}

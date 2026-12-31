@@ -1,0 +1,163 @@
+namespace pishell
+
+test "RPC bash streams sanitized text, not tool decorations or status messages" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-rpc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let streamed = ""
+        let command = r"printf '\033[3'; sleep .02; printf '1mred\033[0m\r\n\0\001'; printf '\033]0;title\007err' >&2; exit 19"
+        let result = bash(command, t.path(), t.path(), { => false }, { delta => streamed.push(delta) })
+        assert result.text == "red\nerr" && streamed == result.text
+        assert result.exit_code == 19 && !result.cancelled && result.error == ""
+        assert !result.truncated && result.full_path == ""
+        let silent = bash("true", t.path(), t.path(), { => false }, { _ => () })
+        assert silent.text.is_empty() && silent.exit_code == 0 && silent.error.is_empty()
+        let color = r"printf '\033[31m\033[0m%.0s' {1..7000}; echo done"
+        let cleaned = bash(color, t.path(), t.path(), { => false }, { _ => () })
+        assert cleaned.text == "done\n" && !cleaned.truncated && cleaned.full_output_error.is_empty()
+        assert std.sys.Fs.list(t.path())?.is_empty()
+    }
+}
+
+test "RPC bash distinguishes failed invocation from cancellation, retaining partial output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-rpc-cancel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bad = bash("touch effect\0", t.path(), "", { => false }, { _ => () })
+        assert !bad.error.is_empty() && !bad.cancelled && bad.exit_code == -1
+        let missing = bash("true", t.join("missing")?, "", { => false }, { _ => () })
+        assert missing.error.contains("Working directory does not exist")
+        let early = bash("touch effect", t.path(), "", { => true }, { _ => () })
+        assert early.cancelled && early.exit_code == -1 && early.text.is_empty()
+        let stop = std.cell.Cell.new(false)
+        let cancelled = bash("printf ready; sleep 2; touch effect", t.path(), "", { => stop.get() }, { _ => stop.set(true) })
+        assert cancelled.cancelled && cancelled.exit_code == -1 && cancelled.error == ""
+        assert cancelled.text == "ready"
+        assert !std.sys.Fs.exists(t.join("effect")?)?
+    }
+}
+
+test "only truncated tools create exclusive private files under the supplied root" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-output")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("scratch space")?
+        std.sys.Fs.make_dir_all(dir)?
+        let short = request("bash", r#"{"command":"seq 2000"}"#)
+        let exact = run_with_scratch(short, t.path(), dir, { => false }, { _ => () })
+        assert !exact.is_error && exact.details == "" && std.sys.Fs.list(dir)?.is_empty()
+        let full = bash("printf '%051200d' 0", t.path(), dir, { => false }, { _ => () })
+        assert !full.truncated && full.text.len() == 51200 && std.sys.Fs.list(dir)?.is_empty()
+        let by_lines = request("bash", r#"{"command":"seq 3000; exit 9"}"#)
+        let streamed = ""
+        let lines = run_with_scratch(by_lines, t.path(), dir, { => false }, { delta => streamed.push(delta) })
+        let first = piwire.field(lines.details, "fullOutputPath")
+        assert lines.is_error && lines.text.ends_with("Full output: $first]\n\nCommand exited with code 9")
+        assert piwire.raw(lines.details, "fullOutputError").is_empty()
+        assert std.path.parent(first)? == dir
+        assert (std.sys.Fs.lstat(first)?.mode & 0o777) == 0o600
+        assert std.sys.Fs.read_text(first)? == streamed && streamed.starts_with("1\n2\n") && streamed.ends_with("3000\n")
+        let by_bytes = request("bash", r#"{"command":"printf '\\377'; printf '%0140000d' 0; printf last >&2"}"#)
+        let bytes = run_with_scratch(by_bytes, t.path(), dir, { => false }, { _ => () })
+        let second = piwire.field(bytes.details, "fullOutputPath")
+        assert !bytes.is_error && first != second && std.path.parent(second)? == dir
+        let raw = std.sys.Fs.read(second)?
+        assert raw.len() == 140005 && raw[0] == 255 && raw[raw.len() - 1] == 't'
+        assert std.sys.Fs.read_text(first)? == streamed
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "RPC spills all sanitized bytes and returns just the display tail even after cancellation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-rpc-spill")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let stop = std.cell.Cell.new(false)
+        let streamed = ""
+        let command = r"printf '\033[31mfirst\033[0m\r\n'; printf '%0140000d' 0; printf '\nlast\r\n'; sleep 2"
+        let result = bash(command, t.path(), t.path(), { => stop.get() }) { delta =>
+            streamed.push(delta)
+            if streamed.ends_with("last\n") { stop.set(true) }
+        }
+        assert result.cancelled && result.truncated && result.error == ""
+        assert result.text == "last"
+        assert std.path.parent(result.full_path)? == t.path()
+        assert std.sys.Fs.read_text(result.full_path)? == streamed
+        assert streamed.starts_with("first\n") && streamed.len() == 140012
+    }
+}
+
+priv layer FixedSeed: std.sys.Fs needs { std.sys.Fs } {
+    fn temp_seed(_leaf: str) -> (i32, u64) { (7, 1) }
+    ..
+}
+
+test "exclusive spill creation skips an existing link without writing through or removing it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-collision")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let first = std.os.temp_name(t.path(), "pi-bash.log", 7, 1)
+        std.sys.Fs.symlink("keep", first)?
+        std.sys.write_text(t.join("keep")?, "unchanged")?
+        provide { FixedSeed } {
+            let result = bash("seq 3000", t.path(), t.path(), { => false }, { _ => () })
+            assert result.full_path == std.os.temp_name(t.path(), "pi-bash.log", 7, 2)
+            assert result.text.starts_with("1001\n") && result.text.ends_with("\n3000")
+        }
+        assert std.sys.Fs.read_link(first)? == "keep"
+        assert std.sys.Fs.read_text(t.join("keep")?)? == "unchanged"
+    }
+}
+
+priv layer WriteFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if !bytes.is_empty() { std.sys.Fs.write_all(fd, bytes[..1])? }
+        fail std.sys.io(.Denied, "write")
+    }
+    ..
+}
+
+priv layer CloseFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io(.Denied, "close")
+    }
+    ..
+}
+
+test "write and close failures remove partial files without discarding the tail" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-io-failure")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { WriteFailure } {
+            let result = bash("seq 3000", t.path(), t.path(), { => false }, { _ => () })
+            assert result.error.is_empty() && result.exit_code == 0 && result.truncated
+            assert result.full_path.is_empty() && !result.full_output_error.is_empty()
+            assert result.text.ends_with("2999\n3000")
+        }
+        assert std.sys.Fs.list(t.path())?.is_empty()
+        provide { CloseFailure } {
+            let cmd = request("bash", r#"{"command":"seq 3000"}"#)
+            let result = run_with_scratch(cmd, t.path(), t.path(), { => false }, { _ => () })
+            assert !result.is_error && result.text.starts_with("1001\n")
+            assert !piwire.field(result.details, "fullOutputError").is_empty()
+            assert piwire.raw(result.details, "fullOutputPath").is_empty()
+        }
+        assert std.sys.Fs.list(t.path())?.is_empty()
+    }
+}
+
+test "disabled or unavailable scratch reports fullOutputError without losing the result" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-no-spill")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cmd = request("bash", r#"{"command":"seq 3000"}"#)
+        for scratch in ["", t.join("missing")?] {
+            let result = run_with_scratch(cmd, t.path(), scratch, { => false }, { _ => () })
+            assert !result.is_error && result.text.starts_with("1001\n") && result.text.contains("Could not save the full output:")
+            assert !piwire.field(result.details, "fullOutputError").is_empty()
+            assert piwire.raw(result.details, "fullOutputPath").is_empty()
+        }
+        assert std.sys.Fs.list(t.path())?.is_empty()
+    }
+}

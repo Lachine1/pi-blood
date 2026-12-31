@@ -1,0 +1,11 @@
+Package {
+    name: "piai"
+    version: "0.1.0"
+    caps: [.Clock]
+    test_caps: [.Clock, .Net, .Scheduler]
+    deps: [Dep { name: "piwire", caps: [] }]
+    ffi: Ffi {
+        symbols: ["piai_curl_open", "piai_curl_step", "piai_curl_close"]
+        common: Link { c_sources: ["curl_host.c"], libs: ["curl"], ld_flags: ["-pthread"] }
+    }
+}

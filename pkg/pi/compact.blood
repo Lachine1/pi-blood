@@ -1,0 +1,112 @@
+// Pi checkpointing: keep raw history immutable and summarize only the prefix of the
+// selected projection. Never send deleted, sibling-branch, or excluded Bash content.
+namespace pi
+
+priv struct Summary {
+    active: bool = false
+    id: str = ""
+    first: str = ""
+    tokens: u64 = 0
+    prompt: str = ""
+    then_prompt: Option<str> = .None
+    answer: piwire.Answer = piwire.Answer {}
+}
+
+priv fn estimate(msg: str) -> u64 { (msg.len() + 3) / 4 }
+
+priv fn over_limit(app: App) -> bool {
+    if !app.auto_compact || app.agent.messages.is_empty() { return false }
+    let window = count(model_info(app.opts), "contextWindow")
+    if window <= 16384 { return false }
+    let tokens = count(app.agent.last_usage, "totalTokens")
+    if tokens == 0 {
+        for msg in app.agent.messages { tokens += estimate(msg) }
+    }
+    tokens > window - 16384
+}
+
+// A valid cut keeps assistant/tool pairs together. The source ID cannot be
+// recovered from an array offset because some entries do not project a message.
+priv fn checkpoint_plan(s: pistore.Session, instructions: str, keep: u64) -> Summary {
+    let context = pistore.project(s, "")
+    if !context.error.is_empty() || context.origins.len() != context.messages.len() { return Summary {} }
+    let boundary = context.messages.len()
+    let tokens: u64 = 0
+    let i = boundary
+    while i > 0 {
+        i -= 1
+        let msg = context.messages[i]
+        let role = piwire.field(msg, "role")
+        if tokens < keep && (role is "user" | "assistant" | "custom" | "branchSummary" | "bashExecution") { boundary = i }
+        tokens += estimate(msg)
+    }
+    if boundary == context.messages.len() || boundary == 0 || tokens < keep { return Summary {} }
+    let prefix = for_provider(context.messages.slice(0, boundary))
+    let transcript = ""
+    let new_content = false
+    for item in prefix {
+        if piwire.role(item) == .System { continue }
+        transcript.push(item)
+        transcript.push("\n")
+    }
+    for n in 0..boundary {
+        if piwire.role(context.messages[n]) is .User | .Assistant { new_content = true }
+    }
+    if !new_content || transcript.is_empty() { return Summary {} }
+    transcript.push("\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. Use the headings Goal, Constraints & Preferences, Progress (Done, In Progress, Blocked), Key Decisions, Next Steps, Critical Context. Keep each section concise. Preserve exact file paths, function names, and error messages. Integrate earlier summaries. Do not continue the tasks.")
+    if !instructions.is_empty() { transcript.push("\nAdditional instructions: $instructions") }
+    Summary { active: true, tokens, prompt: transcript, first: context.origins[boundary].clone() }
+}
+
+priv fn commit_summary(mut app: App, work: Summary) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !app.error.is_empty() { return fail_command(app.error) }
+    if !work.answer.error.is_empty() { return fail_command(work.answer.error) }
+    if work.answer.stop != "stop" || work.answer.text.trim().is_empty() || !work.answer.calls.is_empty() {
+        return fail_command("No complete text summary returned")
+    }
+    let data = "\"summary\":${piwire.quote(work.answer.text)},\"firstKeptEntryId\":${piwire.quote(work.first)},\"tokensBefore\":${work.tokens}"
+    let entry = "{\"type\":\"compaction\",$data,\"usage\":${work.answer.usage}}"
+    let error = save_entry(mut app, entry)
+    if !error.is_empty() { return fail_command(error) }
+    let projection = pistore.project(app.session, "")
+    if !projection.error.is_empty() {
+        // An entry has already been committed. Do not continue with stale
+        // messages, but finish the event and RPC response before exiting.
+        app.error = projection.error.clone()
+        return fail_command(projection.error)
+    }
+    app.agent.messages = projection.messages
+    app.agent.last_usage = piwire.EMPTY_USAGE
+    ok("{$data}")
+}
+
+// The summary request uses the selected model with *no* tools. The owner
+// remains responsive to RPC abort; neither partial summaries nor errors commit.
+priv fn do_compaction(mut app: App, signals: std.sys.SignalWatcher)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc, piai.Curl } {
+    let reason = if app.compact.then_prompt.is_none() { "manual" } else { "threshold" }
+    notify(mut app, "{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
+    if !app.interrupt && app.error.is_empty() { dispatch(mut app, signals) }
+    let work = std.mem.replace(mut app.compact, Summary {})
+    let cancelled = app.interrupt || app.quit || work.answer.stop == "aborted"
+    app.interrupt = false
+    let reply = if cancelled { fail_command("Compaction aborted") } else { commit_summary(mut app, work) }
+    let payload = if cancelled { "" } else if reply.error.is_empty() { ",\"result\":${reply.data}" }
+        else { ",\"errorMessage\":${piwire.quote(reply.error)}" }
+    notify(mut app, "{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":$cancelled,\"willRetry\":false$payload}")
+    if work.then_prompt is .Some(prompt) {
+        if reply.error.is_empty() && app.error.is_empty() {
+            piagent.start(mut app.agent, prompt, now())
+            return
+        }
+        // The prompt was acknowledged but the agent never started. Settle it
+        // once without inventing a user entry, a model call or a second reply.
+        notify(mut app, "{\"type\":\"agent_settled\",\"aborted\":$cancelled}")
+        if app.terminal { notice(mut app, reply.error) }
+        else if app.opts.mode != "rpc" && app.error.is_empty() { app.error = reply.error }
+    } else if app.opts.mode == "rpc" {
+        let line = response(work.id, "compact", reply)
+        output(mut app, "$line\n")
+    } else if reply.error.is_empty() { notice(mut app, "Context compacted. Original entries retained in the session tree.") }
+    else { notice(mut app, reply.error) }
+}

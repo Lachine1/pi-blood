@@ -1,0 +1,13 @@
+Pi CLI source: https://github.com/earendil-works/pi
+Release: v1.12.0
+Commit: 145f6b3a1f9239e82e587ad60a17290227ae1b55
+MIT, Copyright (c) 2026 Earendil Inc., see LICENSE
+
+This is an independent port, not the official Pi executable. Keep the
+original package source and tests at this revision for differential tests.
+
+Model data: @earendil-works/pi-ai 1.12.0 (npm, MIT), dist/providers/data
+Release manifest SHA-256: 2ac370ac3dfcdf1c7207e67865d3d2ab33627806230f81adefbbe6bdf07ed075
+Compiled subset SHA-256: 4e5a6b9cedb32c1f4631716c4a71de431748fa9455cb873fb314e52d2122d4d7
+Verify with: python3 scripts/freeze_catalog.py --verify PATH_TO_PI_AI_PACKAGE
+Only the selected provider/API combinations in that generator are included.

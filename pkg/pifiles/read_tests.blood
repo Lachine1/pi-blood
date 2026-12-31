@@ -1,0 +1,159 @@
+// Read fixtures from tools.test.ts and read-streaming.test.ts.
+namespace pifiles
+
+test "read: offset and limit are one-based, null is omission, and LF at EOF counts" {
+    provide { std.sys.MemFs } {
+        let input = "\u{feff}é€😀\r\nñ𐍈字\r\n\r\ngamma\n"
+        std.sys.write_text("f", input)?
+        assert read_at_path("f", ".").text == input
+        assert invoke("read", r#"{"path":"f","offset":"2","limit":"2"}"#, ".").text == "ñ𐍈字\r\n\r\n\n[2 more lines in file. Use offset=4 to continue.]"
+        assert invoke("read", r#"{"path":"f","offset":4,"limit":null}"#, ".").text == "gamma\n"
+        assert invoke("read", r#"{"path":"f","offset":-4,"limit":1}"#, ".").text == "\u{feff}é€😀\r\n\n[4 more lines in file. Use offset=2 to continue.]"
+        assert invoke("read", r#"{"path":"f","offset":2,"limit":0}"#, ".").text == "\n\n[4 more lines in file. Use offset=2 to continue.]"
+        let last = invoke("read", r#"{"path":"f","offset":5}"#, ".")
+        assert !last.is_error && last.text.is_empty()
+        let beyond = invoke("read", r#"{"path":"f","offset":6}"#, ".")
+        assert beyond.is_error && beyond.text == "Offset 6 is beyond end of file (5 lines total)"
+    }
+}
+
+test "read: fractional and negative ranges preserve Pi array slicing and notices" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "one\ntwo\nthree\nfour")?
+        assert invoke("read", r#"{"path":"f","offset":2.5,"limit":1}"#, ".").text == "two\n\n[1.5 more lines in file. Use offset=3.5 to continue.]"
+        assert invoke("read", r#"{"path":"f","limit":-1}"#, ".").text == "one\ntwo\nthree\n\n[5 more lines in file. Use offset=0 to continue.]"
+        assert invoke("read", r#"{"path":"f","offset":1,"limit":1.5}"#, ".").text == "one\n\n[2.5 more lines in file. Use offset=2.5 to continue.]"
+    }
+}
+
+test "read: line truncation counts selected lines separately, preserves details key order" {
+    provide { std.sys.MemFs } {
+        let body = "x\n".repeat(2000)
+        std.sys.write_text("big", body)?
+        let fits = read_at_path("big", ".")
+        assert fits.text == body && fits.details.is_empty()
+        std.sys.write_text("big", "skip\n${body}\nend\n")?
+        let truncated = invoke("read", r#"{"path":"big","offset":2}"#, ".")
+        let kept = body[..body.len() - 1]
+        assert truncated.text == "$kept\n\n[Showing lines 2-2001 of 2004. Use offset=2002 to continue.]"
+        assert truncated.details == "{\"truncation\":{\"content\":${piwire.quote(kept)},\"truncated\":true,\"truncatedBy\":\"lines\",\"totalLines\":2002,\"totalBytes\":4005,\"outputLines\":2000,\"outputBytes\":3999,\"lastLinePartial\":false,\"firstLineExceedsLimit\":false,\"maxLines\":2000,\"maxBytes\":51200}}"
+        let limited = invoke("read", r#"{"path":"big","offset":2,"limit":2000}"#, ".")
+        assert limited.details == ""
+        assert limited.text.ends_with("[3 more lines in file. Use offset=2002 to continue.]")
+    }
+}
+
+test "read: byte cap never splits a line, including the exact-cap plus LF edge" {
+    provide { std.sys.MemFs } {
+        let full = "é".repeat(25600)
+        std.sys.write_text("big", full)?
+        assert read_at_path("big", ".").text == full
+        std.sys.write_text("big", "$full\n")?
+        let edge = read_at_path("big", ".")
+        assert edge.text == "$full\n\n[Showing lines 1-1 of 2. Use offset=2 to continue.]"
+        std.sys.write_text("big", "a\nb\n$full\nc")?
+        let result = read_at_path("big", ".")
+        assert result.text == "a\nb\n\n[Showing lines 1-2 of 4 (50.0KB limit). Use offset=3 to continue.]"
+        assert piwire.raw(piwire.raw(result.details, "truncation"), "totalBytes") == "51206"
+        std.sys.write_text("big", "start\n${full}é\nend")?
+        let huge = invoke("read", r#"{"path":"big","offset":2}"#, ".")
+        assert huge.text == "[Line 2 is 50.0KB, exceeds 50.0KB limit. Use bash: sed -n '2p' big | head -c 51200]"
+        let detail = piwire.raw(huge.details, "truncation")
+        assert piwire.flag(detail, "firstLineExceedsLimit") && piwire.raw(detail, "outputLines") == "0"
+        assert piwire.raw(detail, "totalBytes") == "51206"
+    }
+}
+
+test "read: streamed long line, a multibyte character split at 64KiB and invalid UTF-8" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pifiles-chunks-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cwd = t.path()
+        let path = t.join("log")?
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("x".repeat(65532))
+        buf.push_str("\na😀b\n")
+        buf.push_bytes(b"a\xc3\n\xe2\x82\n\xff\xfe\x80\xf0\x9f\x98\n\xed\xa0\x80")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+        let r = invoke("read", r#"{"path":"log","offset":2}"#, cwd)
+        assert r.text == "a😀b\na�\n�\n����\n���"
+        std.sys.write_text(path, "z".repeat(2097152))?
+        let huge = read_at_path("log", cwd)
+        assert huge.text == "[Line 1 is 2.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' log | head -c 51200]"
+        assert piwire.raw(piwire.raw(huge.details, "truncation"), "totalBytes") == "2097152"
+        let polls: u64 = 0
+        let call = piwire.Call { id: "abort", name: "read", args: r#"{"path":"log"}"# }
+        let stop = run(call, cwd, { =>
+            polls += 1
+            polls >= 8
+        }, { _ => () })
+        assert stop.is_error && stop.text == "Operation aborted"
+    }
+}
+
+test "read: sniff magic, send text before image, keep image extensions with text as text" {
+    provide { std.sys.MemFs } {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=="
+        std.sys.Fs.write("image.txt", std.enc.base64_decode_vec(png, .Standard)?)?
+        let result = read_at_path("image.txt", ".")
+        assert result.text == "Read image file image.txt [image/png]"
+        let parts = piwire.vector(result.content)
+        assert parts.len() == 2
+        assert piwire.field(parts[0], "text") == result.text
+        assert piwire.field(parts[1], "type") == "image"
+        assert piwire.field(parts[1], "mimeType") == "image/png"
+        assert piwire.field(parts[1], "data") == png
+        std.sys.write_text("not.png", "definitely not a png")?
+        let text = read_at_path("not.png", ".")
+        assert text.content.is_empty() && text.text == "definitely not a png"
+    }
+}
+
+test "read: a small uncompressed BMP is converted into a PNG block" {
+    provide { std.sys.MemFs } {
+        let bmp = "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AA=="
+        std.sys.Fs.write("image.bmp", std.enc.base64_decode_vec(bmp, .Standard)?)?
+        let result = read_at_path("image.bmp", ".")
+        assert result.text == "Read image file image.bmp [image/png]\n[Image converted from image/bmp to image/png.]"
+        let parts = piwire.vector(result.content)
+        assert parts.len() == 2
+        let data = std.enc.base64_decode_vec(piwire.field(parts[1], "data"), .Standard)?
+        assert data[..8].eq(b"\x89PNG\r\n\x1a\n")
+        assert std.bytes.load_u32_be(data, 29) == std.hash.crc32(data[12..29])
+        let end = 41 + std.bytes.load_u32_be(data, 33).to_u64()
+        assert std.bytes.load_u32_be(data, end) == std.hash.crc32(data[37..end])
+        let pixel = std.compress.deflate.inflate_zlib(data[41..end], std.compress.deflate.Options { max_out: 4 })?
+        assert pixel.view_of().eq(b"\x00\xff\x00\x00")
+    }
+}
+
+test "read: a synthetic 200MB line is counted without retaining that line" {
+    let s = Selection {}
+    let chunk = "x".repeat(65536)
+    for _ in 0..3200 {
+        select_chunk(mut s, chunk, 0, std.u64.MAX)
+        assert s.head.len() <= 51204
+    }
+    let r = read_result(s, "big.log", 0.0, .None)
+    assert r.text == "[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c 51200]"
+    assert piwire.raw(piwire.raw(r.details, "truncation"), "totalBytes") == "209715200"
+}
+
+test "read: chunk splits at either side of LF preserve slices and byte counts" {
+    let text = "alpha\r\n\nbeta\nend\n"
+    let lines = text.split("\n")
+    for pos in 0..=text.len() {
+        for start in 0..lines.len() {
+            for stop in start..=lines.len() {
+                let expected = std.text.join(lines.slice(start, stop), "\n")
+                let s = Selection {}
+                select_chunk(mut s, text[..pos], start, stop)
+                select_chunk(mut s, text[pos..], start, stop)
+                assert s.head == expected && s.total_bytes == expected.len()
+                assert s.line + 1 == lines.len()
+                assert s.newlines == expected.count("\n")
+                if stop > start { assert s.first_bytes == lines[start].len() }
+            }
+        }
+    }
+}

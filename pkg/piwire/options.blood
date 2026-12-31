@@ -1,0 +1,62 @@
+namespace piwire
+
+// Resolved invocation. Secrets stay here and in Request, not in saved messages or the wire event stream.
+pub struct Options {
+    pub error: str = ""
+    pub action: str = ""
+    pub mode: str = "text"
+    pub print: bool = false
+    pub prompt: str = ""
+    pub additional_prompts: Vec<str> = []
+    pub theme: str = "dark"
+    pub quiet_startup: str = "none"
+    pub verbose: bool = false
+    pub true_color: Option<bool> = .None
+    pub hardware_cursor: bool = false
+    pub editor_padding: u64 = 0
+    pub output_padding: u64 = 1
+    pub hide_thinking: bool = false
+    pub context_paths: Vec<str> = []
+    pub provider: str = "openai"
+    pub api: str = "openai-completions"
+    pub model: str = ""
+    pub api_key: str = ""
+    pub base_url: str = ""
+    pub thinking: str = "off"
+    pub cwd: str = ""
+    pub agent_dir: str = ""
+    pub session_dir: str = ""
+    pub session: str = ""
+    pub session_id: str = ""
+    pub fork_session: str = ""
+    pub continue_recent: bool = false
+    pub resume: bool = false
+    pub no_session: bool = false
+    pub name: str = ""
+    pub tools: Vec<str> = []
+    pub include_extra: Vec<str> = ["*"]
+    pub exclude_extra: Vec<str> = []
+    pub trusted: bool = false
+    pub offline: bool = false
+    pub system: str = ""
+    pub append_system: str = ""
+    pub tui_mode: str = "fullscreen"
+    pub max_turns: u64 = 40
+    pub timeout_ms: u64 = 120000
+    pub max_tokens: u64 = 0
+    pub retries: u64 = 2
+    pub fixture: str = ""
+    pub models: Vec<str> = []
+    pub scoped: bool = false
+    pub explicit_model: bool = false
+    pub explicit_thinking: bool = false
+    pub explicit_limit: bool = false
+    pub extensions: Vec<str> = []
+    pub no_mcp: bool = false
+    pub no_extensions: bool = false
+    pub no_skills: bool = false
+    pub no_templates: bool = false
+    pub no_context: bool = false
+    pub templates: Vec<str> = []
+    pub skills: Vec<str> = []
+}

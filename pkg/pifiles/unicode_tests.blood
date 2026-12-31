@@ -1,0 +1,11 @@
+// NFKC in edit.ts, NFD for the decomposed macOS spellings in path-utils.ts.
+namespace pifiles
+
+test "normalization: compatibility folding, composition, canonical ordering and Hangul" {
+    assert normalize_unicode("ﬁle ⁺ ² ＡＢＣ１２３", true) == "file + 2 ABC123"
+    assert normalize_unicode("cafe\u{301}", true) == "café"
+    assert normalize_unicode("café", false) == "cafe\u{301}"
+    assert normalize_unicode("c\u{301}\u{327}", true) == "ḉ"
+    assert normalize_unicode("\u{1100}\u{1161}\u{11a8} 한", true) == "각 한"
+    assert normalize_unicode("한", false) == "\u{1112}\u{1161}\u{11ab}"
+}

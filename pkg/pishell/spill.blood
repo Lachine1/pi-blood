@@ -1,0 +1,95 @@
+namespace pishell
+
+priv struct SavedOutput {
+    path: str = ""
+    error: str = ""
+}
+
+// Before truncation we need at most one display window of raw bytes. After
+// that point keep the same open descriptor for the remainder of the stream.
+priv linear struct Spill {
+    file: Option<std.sys.AtomicFile> = .None
+    prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    error: str = ""
+    size: u64 = 0
+}
+
+priv fn retain(mut spill: Spill, scratch: str, truncated: bool, bytes: [u8]) needs { std.sys.Fs } {
+    if !spill.error.is_empty() { return }
+    if scratch.is_empty() {
+        if truncated { spill.error = "only the in-memory tail is retained" }
+        return
+    }
+    spill.size += bytes.len()
+    if !truncated {
+        spill.prefix.push_bytes(bytes)
+        return
+    }
+    if spill.file.is_none() {
+        if scratch.contains("\0") {
+            spill.error = "NUL in scratch directory"
+            return
+        }
+        let dir = std.sys.Fs.resolve(scratch) catch {
+            e => {
+                spill.error = "$e"
+                return
+            }
+        }
+        // AtomicFile creates a seeded sibling with CreateNew, retrying name
+        // collisions. Keep that exclusive file itself; never commit over a target.
+        let file = std.sys.AtomicFile.create(std.path.join(dir, "pi-bash.log"), 0o600) catch {
+            e => {
+                spill.error = "$e"
+                return
+            }
+        }
+        if std.mem.replace(mut spill.file, .Some(move file)) is .Some(old) {
+            std.sys.AtomicFile.abort(move old)
+        }
+    }
+    if spill.file is .Some(file) {
+        if !spill.prefix.is_empty() {
+            file.write_all(spill.prefix) catch {
+                e => {
+                    spill.error = "$e"
+                    return
+                }
+            }
+            spill.prefix.clear()
+        }
+        file.write_all(bytes) catch { e => { spill.error = "$e" } }
+    }
+}
+
+// A write or close can fail even after a successful open. Never advertise a
+// partial file as complete, nor a pathname that disappeared while Bash ran.
+priv fn finish_spill(move spill: Spill) -> SavedOutput needs { std.sys.Fs } {
+    let Spill { file, prefix: _, error, size } = spill
+    let .Some(opened) = file else { return SavedOutput { error } }
+    if !error.is_empty() {
+        std.sys.AtomicFile.abort(move opened)
+        return SavedOutput { error }
+    }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move opened)
+    let path = tmp.to_str_lossy()
+    let id: Option<std.sys.FileId> = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => st.file_id()
+        .Err(_) => .None
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    let st = std.sys.Fs.lstat(path) catch { e => return SavedOutput { error: "$e" } }
+    if !(st.kind is .File) || (id.is_some() && st.file_id() != id) {
+        return SavedOutput { error: "Output file replaced while the command was running" }
+    }
+    if closed is .Err(e) { return discard_output(tmp, "$e") }
+    if st.len != size { return discard_output(tmp, "Incomplete output file") }
+    SavedOutput { path }
+}
+
+priv fn discard_output(tmp: std.path.OsPath, reason: str) -> SavedOutput needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(tmp) catch {
+        e => return SavedOutput { error: "$reason; could not remove incomplete file: $e" }
+    }
+    SavedOutput { error: reason.clone() }
+}

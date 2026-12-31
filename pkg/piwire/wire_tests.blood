@@ -1,0 +1,19 @@
+namespace piwire
+
+test "wire: nested tool arguments are objects, not strings" {
+    let c = Call { id: "req-1", name: "read", args: r#"{"path":"folder/a.txt"}"# }
+    let encoded = call_json(c)
+    let block = std.json.Value.parse(encoded)?
+    assert block.get("arguments")?.get("path")?.as_str() == .Some("folder/a.txt")
+    assert field(encoded, "name") == "read"
+    assert field(encoded, "id") == "req-1"
+    assert field(encoded, "type") == "toolCall"
+}
+
+test "wire: missing versus null, quoting, empty lists" {
+    assert raw(r#"{"k":null}"#, "k") == "null"
+    assert raw("{}", "k") == ""
+    assert quote("one\n\"two") == r#""one\n\"two""#
+    assert array([]) == "[]"
+    assert vector(r#"[1,null,{"ok":true}]"#).len() == 3
+}

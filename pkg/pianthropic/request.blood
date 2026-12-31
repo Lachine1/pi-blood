@@ -1,0 +1,141 @@
+// Pi's buildParams / convertTools. piwire.Request has no catalog or session
+// handle: send the full transcript with the default short cache breakpoints.
+namespace pianthropic
+
+priv fn field(obj: std.json.DocNode, key: str) -> str {
+    let .Some(v) = obj.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn flag(obj: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = obj.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+priv fn cache_control(mut w: std.json.Writer) {
+    w.field_object("cache_control") { c => c.field_str("type", "ephemeral") }
+}
+
+// Family rules from catalog/families/anthropic.ts. Only enable a reasoning
+// option when requested; some adaptive families reject an explicit "disabled".
+priv fn adaptive(model: str) -> bool {
+    let id = model.replace(".", "-")
+    for family in ["opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "sonnet-4-6", "sonnet-5", "haiku-5", "fable-5", "mythos-5"] {
+        if id.contains(family) { return true }
+    }
+    false
+}
+
+priv fn budget(level: str) -> u64 {
+    match level {
+        "minimal" => 1024
+        "low" => 2048
+        "medium" => 8192
+        "high" | "xhigh" | "max" => 16384
+        _ => 0
+    }
+}
+
+priv fn write_limits(mut w: std.json.Writer, req: piwire.Request) -> bool {
+    let desired = budget(req.thinking)
+    let id = req.model.replace(".", "-")
+    let auto = adaptive(id)
+    // A zero limit means unspecified. No model ceiling travels in Request;
+    // reserve room for the requested budget, but honor an explicit hard cap.
+    let ceiling = req.max_tokens
+    if ceiling == 0 { ceiling = if auto { 8192 } else { 8192 + desired } }
+    w.field_u64("max_tokens", ceiling)
+    if desired == 0 {
+        if req.thinking != "off" && !req.thinking.is_empty() { return false }
+        let toggle = id.starts_with("claude-3-7-") || id.starts_with("claude-haiku-4") ||
+            id.starts_with("claude-sonnet-4") || id.starts_with("claude-opus-4") ||
+            id == "claude-sonnet-5" || id == "claude-opus-5"
+        if toggle { w.field_object("thinking") { t => t.field_str("type", "disabled") } }
+    } else if auto {
+        let effort = match req.thinking {
+            "minimal" => "low"
+            "xhigh" if id.contains("-4-6") => "high"
+            _ => req.thinking.clone()
+        }
+        w.field_object("thinking") { t =>
+            t.field_str("type", "adaptive")
+            t.field_str("display", "summarized")
+        }
+        w.field_object("output_config") { config => config.field_str("effort", effort) }
+    } else {
+        if ceiling <= 1024 { return false }
+        let tokens = std.num.min(desired, std.num.max(1024, ceiling - 1024))
+        w.field_object("thinking") { t =>
+            t.field_str("type", "enabled")
+            t.field_u64("budget_tokens", tokens)
+            t.field_str("display", "summarized")
+        }
+    }
+    true
+}
+
+// Anthropic rejects root unions. Retain property definitions, references and
+// additionalProperties; non-strict sampling must never satisfy a strict mandate.
+priv fn write_tools(mut w: std.json.Writer, tools: Vec<str>) -> bool {
+    if tools.is_empty() { return true }
+    w.key("tools")
+    w.begin_array()
+    for i in 0..tools.len() {
+        let doc = std.json.Doc.parse(tools[i]) catch { std.json.Bad { .. } => return false }
+        let tool = doc.root()
+        let name = field(tool, "name")
+        let .Some(schema) = tool.get("parameters") else { return false }
+        if !identifier(name) || !schema.is_object() { return false }
+        if tool.get("constrainedSampling") is .Some(config) && field(config, "strict") == "require" { return false }
+        if schema.get("type") is .Some(t) && t.as_str() != .Some("object") { return false }
+        w.begin_object()
+        w.field_str("name", name)
+        w.field_str("description", field(tool, "description"))
+        w.field_bool("eager_input_streaming", true)
+        w.key("input_schema")
+        w.begin_object()
+        w.field_str("type", "object")
+        if schema.get("properties") is .Some(props) {
+            if !props.is_object() { return false }
+            w.field("properties", props.to_value())
+        } else { w.field_object("properties") { _ => () } }
+        if schema.get("required") is .Some(required) {
+            if !required.is_array() { return false }
+            let names = required.elems()
+            while names.next(required) is .Some(item) {
+                if !item.is_str() { return false }
+            }
+            w.field("required", required.to_value())
+        } else { w.field_array("required") { _ => () } }
+        for key in ["additionalProperties", r#"$schema"#, r#"$defs"#, "definitions"] {
+            if schema.get(key) is .Some(v) { w.field(key, v.to_value()) }
+        }
+        w.end_object()
+        if i + 1 == tools.len() { cache_control(mut w) }
+        w.end_object()
+    }
+    w.end_array()
+    true
+}
+
+priv fn request_body(req: piwire.Request) -> str {
+    if req.model.trim().is_empty() { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    w.field_bool("stream", true)
+    if !write_limits(mut w, req) { return "" }
+    if !req.system.is_empty() {
+        w.key("system")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", req.system)
+        cache_control(mut w)
+        w.end_object()
+        w.end_array()
+    }
+    if !write_messages(mut w, req) || !write_tools(mut w, req.tools) { return "" }
+    w.end_object()
+    w.finish()
+}

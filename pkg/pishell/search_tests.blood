@@ -1,0 +1,277 @@
+namespace pishell
+
+test "search rejects wrong argument types, missing and extra fields, NUL, and unknown tools" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-params")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert invoke(t.path(), "ls", r#"{"limit":false}"#).is_error
+        assert invoke(t.path(), "ls", r#"{"path":[]}"#).is_error
+        assert invoke(t.path(), "ls", r#"{"pattern":""}"#).is_error
+        assert invoke(t.path(), "find", "{}").is_error
+        assert invoke(t.path(), "find", r#"{"pattern":"*","glob":"*.txt"}"#).is_error
+        assert invoke(t.path(), "find", r#"{"pattern":null}"#).is_error
+        assert invoke(t.path(), "find", r#"{"pattern":"*","limit":"Infinity"}"#).is_error
+        assert invoke(t.path(), "find", r#"{"pattern":"*","glob":null}"#).is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":"x","ignoreCase":1}"#).is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":"x","literal":"yes"}"#).is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":"x","context":"0xzz"}"#).is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":"x","context":null,"context":null}"#).is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":"x","glob":"\u0000"}"#).is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":4}"#).is_error
+        assert invoke(t.path(), "unknown", "{}").is_error
+        for name in ["grep", "find", "ls"] {
+            let args = if name == "ls" { "{}" } else { r#"{"pattern":"x"}"# }
+            let result = run(request(name, args), t.path(), { => true }, { _ => () })
+            assert result.is_error && result.text == "Operation aborted"
+        }
+    }
+}
+
+test "search coerces numeric and boolean strings, omitting only optional nulls" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-search-coerce")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("a.txt")?, "start\nA.B\naxb\na.b\n")?
+        std.sys.write_text(t.join("b.txt")?, "")?
+        let ls = invoke(t.path(), "ls", r#"{"limit":"1.5","path":null}"#)
+        assert piwire.raw(ls.details, "entryLimitReached") == "1"
+        assert invoke(t.path(), "find", r#"{"pattern":"*.txt","limit":null,"path":null}"#).text == "a.txt\nb.txt"
+        let args = r#"{"pattern":"a.b","literal":"true","ignoreCase":"TRUE","context":"0","limit":"1"}"#
+        let grep = invoke(t.path(), "grep", args)
+        assert grep.text.starts_with("a.txt:2: A.B\n\n[1 matches")
+        let opts = r#"{"pattern":"a.b","path":null,"glob":null,"literal":"1","ignoreCase":"0","context":null,"limit":null}"#
+        assert invoke(t.path(), "grep", opts).text == "a.txt:4: a.b"
+        let regex = r#"{"pattern":"a.b","literal":"false","ignoreCase":null}"#
+        assert invoke(t.path(), "grep", regex).text == "a.txt:3: axb\na.txt:4: a.b"
+    }
+}
+
+test "find includes nested empty directories but not ignored or linked subtrees" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-find-empty")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("a/empty")?)?
+        std.sys.Fs.make_dir_all(t.join("b/empty")?)?
+        std.sys.Fs.make_dir_all(t.join("private/empty")?)?
+        std.sys.Fs.symlink("a", t.join("link")?)?
+        std.sys.write_text(t.join(".gitignore")?, "private/\n")?
+        assert invoke(t.path(), "find", r#"{"pattern":"empty"}"#).text == "a/empty/\nb/empty/"
+        let one = invoke(t.path(), "find", r#"{"pattern":"**/empty","limit":1}"#)
+        assert one.text.starts_with("a/empty/\n\n[1 results limit reached.")
+        assert invoke(t.path(), "find", r#"{"pattern":"a"}"#).text == "a/"
+    }
+}
+
+test "find and grep inherit parent ignores except across a repository root" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-parents")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join(".git")?)?
+        std.sys.Fs.make_dir_all(t.join("sub/nested/.git")?)?
+        std.sys.write_text(t.join(".gitignore")?, "hidden.txt\n/sub/empty/\n")?
+        std.sys.Fs.make_dir_all(t.join("sub/empty")?)?
+        std.sys.write_text(t.join("sub/hidden.txt")?, "line\n")?
+        std.sys.write_text(t.join("sub/kept.txt")?, "line\n")?
+        std.sys.write_text(t.join("sub/nested/hidden.txt")?, "line\n")?
+        let found = invoke(t.path(), "find", r#"{"path":"sub","pattern":"*.txt"}"#)
+        assert found.text == "kept.txt\nnested/hidden.txt"
+        assert invoke(t.path(), "find", r#"{"path":"sub","pattern":"empty"}"#).text == "No files found matching pattern"
+        let grep = invoke(t.path(), "grep", r#"{"path":"sub","pattern":"line"}"#)
+        assert grep.text.contains("kept.txt:1: line") && !grep.text.starts_with("hidden.txt:") && !grep.text.contains("\nhidden.txt:")
+        assert invoke(t.path(), "grep", r#"{"path":"sub/nested","pattern":"line"}"#).text == "hidden.txt:1: line"
+    }
+}
+
+test "find honors anchored parent rules, negation and nested ignores outside a repository" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-ignore-rules")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("sub/deep/empty")?)?
+        std.sys.Fs.make_dir_all(t.join("sub/empty")?)?
+        std.sys.write_text(t.join(".gitignore")?, "/sub/empty/\n*.tmp\n!keep.tmp\n")?
+        std.sys.write_text(t.join("sub/.ignore")?, "skip.txt\n")?
+        std.sys.write_text(t.join("sub/deep/.gitignore")?, "!save.tmp\n")?
+        for name in ["keep.tmp", "hide.tmp", "Hide.TMP", "deep/save.tmp", "deep/skip.txt"] {
+            std.sys.write_text(t.join("sub/$name")?, "ok")?
+        }
+        let result = invoke(t.path(), "find", r#"{"path":"sub","pattern":"{*.tmp,*.txt,empty}"}"#)
+        assert result.text == "Hide.TMP\ndeep/empty/\ndeep/save.tmp\nkeep.tmp"
+    }
+}
+
+test "ls includes dotfiles, marks directories and reports only a proven limit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-ls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert invoke(t.path(), "ls", "{}").text == "(empty directory)"
+        std.sys.Fs.make_dir_all(t.join("a dir")?)?
+        std.sys.write_text(t.join(".env")?, "")?
+        std.sys.write_text(t.join("Bravo")?, "")?
+        let all = invoke(t.path(), "ls", r#"{"limit":3}"#)
+        assert all.text == ".env\na dir/\nBravo" && all.details == ""
+        let one = invoke(t.path(), "ls", r#"{"limit":-3}"#)
+        assert one.text == ".env\n\n[1 entries limit reached. Use limit=2 for more]"
+        assert piwire.raw(one.details, "entryLimitReached") == "1"
+        assert invoke(t.path(), "ls", r#"{"path":"Bravo"}"#).is_error
+        assert invoke(t.path(), "ls", r#"{"path":"missing"}"#).is_error
+    }
+}
+
+test "grep keeps context once, preserves inner CR and demotes extra matches in the trailing window" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-grep-context")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("a:b.txt")?, "a\rx\r\nMatch one\nb\nmatch two\nmatch three\nc\nmatch four")?
+        let args = r#"{"pattern":"^match","path":"a:b.txt","ignoreCase":true,"context":1,"limit":2.5}"#
+        let result = invoke(t.path(), "grep", args)
+        assert result.text == "a:b.txt-1- a\rx\na:b.txt:2: Match one\na:b.txt-3- b\na:b.txt:4: match two\na:b.txt-5- match three\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]"
+        assert piwire.raw(result.details, "matchLimitReached") == "2"
+        let exact = invoke(t.path(), "grep", r#"{"pattern":"Match","limit":1}"#)
+        assert exact.text == "a:b.txt:2: Match one" && exact.details == ""
+        let none = invoke(t.path(), "grep", r#"{"pattern":"^match","literal":true}"#)
+        assert none.text == "No matches found" && !none.is_error
+        assert invoke(t.path(), "grep", r#"{"pattern":"["}"#).is_error
+    }
+}
+
+test "search arguments are data even for leading hyphens and shell metacharacters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-data")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.join("-dir; touch unexpected")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(root, "--help"), "--pre=$(touch unexpected)\n")?
+        let args = r#"{"path":"-dir; touch unexpected","pattern":"--pre=$(touch unexpected)","literal":true,"glob":"--help"}"#
+        assert invoke(t.path(), "grep", args).text == "--help:1: --pre=$(touch unexpected)"
+        assert invoke(t.path(), "find", r#"{"path":"-dir; touch unexpected","pattern":"--help"}"#).text == "--help"
+        assert invoke(t.path(), "ls", r#"{"path":"-dir; touch unexpected"}"#).text == "--help"
+        assert !std.sys.Fs.exists(t.join("unexpected")?)?
+        assert !std.sys.Fs.exists(std.path.join(root, "unexpected"))?
+    }
+}
+
+test "grep and find anchor path globs at the search directory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-root")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("repo/src")?)?
+        std.sys.Fs.make_dir_all(t.join("repo/sub/src")?)?
+        std.sys.write_text(t.join("repo/src/a.ts")?, "hello\n")?
+        std.sys.write_text(t.join("repo/sub/src/b.ts")?, "hello\n")?
+        let args = r#"{"path":"repo","pattern":"hello","glob":"./src/*.ts"}"#
+        assert invoke(t.path(), "grep", args).text == "src/a.ts:1: hello"
+        assert invoke(t.path(), "grep", r#"{"path":"repo","pattern":"hello","glob":"!./src/**"}"#).text == "sub/src/b.ts:1: hello"
+        for pattern in ["./src/*.ts", "././src/**/*.ts"] {
+            let query = "{\"path\":\"repo\",\"pattern\":${piwire.quote(pattern)}}"
+            assert invoke(t.path(), "find", query).text == "src/a.ts"
+        }
+        let both = invoke(t.path(), "find", r#"{"path":"repo","pattern":"**/src/*.ts","limit":2}"#)
+        assert both.text.contains("src/a.ts") && both.text.contains("sub/src/b.ts") && both.details == ""
+    }
+}
+
+test "find handles hidden files, gitignore outside repos, smart case, parse errors and limits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-find")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join(".hidden")?)?
+        std.sys.write_text(t.join(".hidden/file.TXT")?, "")?
+        std.sys.write_text(t.join("visible.txt")?, "")?
+        std.sys.write_text(t.join("ignored.txt")?, "")?
+        std.sys.write_text(t.join(".gitignore")?, "ignored.txt\n")?
+        let result = invoke(t.path(), "find", r#"{"pattern":"**/*.txt","limit":2}"#)
+        assert !result.is_error && result.details == ""
+        assert result.text.contains(".hidden/file.TXT") && result.text.contains("visible.txt")
+        assert !result.text.contains("ignored.txt")
+        let one = invoke(t.path(), "find", r#"{"pattern":"*.txt","limit":0.5}"#)
+        assert one.text.ends_with("[1 results limit reached. Use limit=2 for more, or refine pattern]")
+        assert piwire.raw(one.details, "resultLimitReached") == "1"
+        assert invoke(t.path(), "find", r#"{"pattern":"["}"#).is_error
+        assert invoke(t.path(), "find", r#"{"pattern":"*.md"}"#).text == "No files found matching pattern"
+    }
+}
+
+test "find supports brace alternatives, classes, escaped stars and absolute globs (3302, 12066)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-globs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("src/deep")?)?
+        std.sys.Fs.make_dir_all(t.join("some")?)?
+        std.sys.write_text(t.join("src/deep/test.spec.ts")?, "")?
+        std.sys.write_text(t.join("some/example.spec.ts")?, "")?
+        std.sys.write_text(t.join("src/a&b (1).ts")?, "")?
+        std.sys.write_text(t.join("src/*.ts")?, "")?
+        let both = invoke(t.path(), "find", r#"{"pattern":"{src,some}/**/[et]*.spec.ts"}"#)
+        assert both.text.contains("some/example.spec.ts") && both.text.contains("src/deep/test.spec.ts")
+        assert invoke(t.path(), "find", r#"{"pattern":"src/[!x]&b (1).ts"}"#).text == "src/a&b (1).ts"
+        assert invoke(t.path(), "find", r#"{"pattern":"src/\\*.ts"}"#).text == "src/*.ts"
+        let abs = piwire.quote(t.join("some/*.ts")?)
+        assert invoke(t.path(), "find", "{\"pattern\":$abs}").text == "some/example.spec.ts"
+    }
+}
+
+test "grep reports full totals after the byte cap and truncates long Unicode lines cleanly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-grep-long")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let line = "match ${std.text.repeat("x", 400)}\n"
+        std.sys.write_text(t.join("many")?, std.text.repeat(line, 200))?
+        let many = invoke(t.path(), "grep", r#"{"path":"many","pattern":"match","limit":150}"#)
+        assert many.text.contains("150 matches limit reached") && many.text.contains("50.0KB limit reached")
+        assert piwire.raw(piwire.raw(many.details, "truncation"), "totalLines") == "150"
+        let prefix = std.text.repeat("x", 499)
+        std.sys.write_text(t.join("long")?, "${prefix}🌱${std.text.repeat("y", 100000)}\nxyz")?
+        let long = invoke(t.path(), "grep", r#"{"path":"long","pattern":"x"}"#)
+        assert piwire.flag(long.details, "linesTruncated")
+        assert long.text.starts_with("long:1: $prefix... [truncated]\nlong:2: xyz")
+        assert !long.text.contains("�")
+    }
+}
+
+test "lookups prefer the exact spelling and keep file URL plus signs literal" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-path")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("a +b")?)?
+        std.sys.write_text(t.join("a +b/plain")?, "hit\n")?
+        let url = piwire.quote("file://${t.path()}/a%20+b")
+        assert invoke(t.path(), "ls", "{\"path\":$url}").text == "plain"
+        assert invoke(t.path(), "grep", r#"{"path":"a\u00a0+b","pattern":"hit"}"#).text == "plain:1: hit"
+        std.sys.Fs.make_dir_all(t.join("a\u{a0}+b")?)?
+        assert invoke(t.path(), "ls", r#"{"path":"a\u00a0+b"}"#).text == "(empty directory)"
+        assert invoke(t.path(), "ls", r#"{"path":"file:///bad%00"}"#).is_error
+    }
+}
+
+test "find respects nested ignores and emits each matching ancestor only once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-ignores")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("a/sub")?)?
+        std.sys.Fs.make_dir_all(t.join("b")?)?
+        std.sys.write_text(t.join("a/.gitignore")?, "ignored.txt\n")?
+        std.sys.write_text(t.join("a/sub/ignored.txt")?, "ignored")?
+        std.sys.write_text(t.join("a/sub/saved.txt")?, "saved")?
+        std.sys.write_text(t.join("b/ignored.txt")?, "saved")?
+        let all = invoke(t.path(), "find", r#"{"pattern":"*.txt"}"#)
+        assert all.text == "a/sub/saved.txt\nb/ignored.txt"
+        assert invoke(t.path(), "find", r#"{"pattern":"a"}"#).text == "a/"
+        assert invoke(t.path(), "find", r#"{"pattern":"[z-a]"}"#).is_error
+        assert invoke(t.path(), "find", r#"{"pattern":"{a,b"}"#).is_error
+    }
+}
+
+test "grep and find use symlinked roots while ls marks links to directories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-links")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("real/sub")?)?
+        std.sys.write_text(t.join("real/sub/note")?, "line\n")?
+        std.sys.Fs.symlink("real", t.join("link")?)?
+        std.sys.Fs.symlink("absent", t.join("broken")?)?
+        assert invoke(t.path(), "ls", "{}").text == "link/\nreal/"
+        assert invoke(t.path(), "find", r#"{"path":"link","pattern":"sub/*"}"#).text == "sub/note"
+        assert invoke(t.path(), "grep", r#"{"path":"link","pattern":"line","glob":"sub/*"}"#).text == "sub/note:1: line"
+        assert invoke(t.path(), "grep", r#"{"path":"broken","pattern":"line"}"#).is_error
+    }
+}

@@ -1,0 +1,105 @@
+// Native Pi v1.12.0 read, write and edit. The caller schedules mutations; no tool prints.
+namespace pifiles
+
+priv const READ_SCHEMA: str = r#"{"name":"read","description":"Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"number","description":"Maximum number of lines to read"}},"required":["path"]},"constrainedSampling":{"type":"json_schema","strict":"prefer"}}"#
+
+priv const WRITE_SCHEMA: str = r#"{"name":"write","description":"Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)"},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"]},"constrainedSampling":{"type":"json_schema","strict":"prefer"}}"#
+
+priv const EDIT_SCHEMA: str = r#"{"name":"edit","description":"Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"]},"description":"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead."}},"required":["path","edits"]},"constrainedSampling":{"type":"json_schema","strict":"prefer"}}"#
+
+pub fn schema(name: str) -> str {
+    match name {
+        "read" => READ_SCHEMA
+        "write" => WRITE_SCHEMA
+        "edit" => EDIT_SCHEMA
+        _ => ""
+    }
+}
+
+priv struct Problem { priv message: str }
+
+priv fn check_stop(cancelled: () -> bool) fails { Problem } {
+    if cancelled() { fail Problem { message: "Operation aborted" } }
+}
+
+priv fn error_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .NotDir => "ENOTDIR"
+        .IsDir => "EISDIR"
+        .Exists => "EEXIST"
+        .Invalid => "EINVAL"
+        .NotPermitted => "EPERM"
+        .NotEmpty => "ENOTEMPTY"
+        .TimedOut => "ETIMEDOUT"
+        .WouldBlock => "EAGAIN"
+        .BrokenPipe => "EPIPE"
+        .Other(28) => "ENOSPC"
+        .Other(30) => "EROFS"
+        .Other(36) => "ENAMETOOLONG"
+        .Other(40) => "ELOOP"
+        _ => "EIO"
+    }
+}
+
+priv fn file_problem(path: FilePath, op: str, kind: std.sys.IoKind) -> Problem {
+    let code = error_code(kind)
+    if op == "edit" && !(kind is .IsDir) {
+        return Problem { message: "Could not edit file: ${path.shown}. Error code: $code." }
+    }
+    if kind is .IsDir && op != "open" {
+        return Problem { message: "EISDIR: illegal operation on a directory, read" }
+    }
+    let reason = match kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .IsDir => "illegal operation on a directory"
+        .NotDir => "not a directory"
+        .Exists => "file already exists"
+        .Invalid => "invalid argument"
+        _ => kind.message()
+    }
+    Problem { message: "$code: $reason, $op '${path.absolute}'" }
+}
+
+// Use an ordinary open/truncate, not an atomic rename: as in fs.writeFile, a symlink
+// remains a symlink, and other links to this inode see the new contents.
+priv fn write_file(path: FilePath, text: str, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { Problem } {
+    let parent = std.path.parent(path.absolute) ?? "."
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail file_problem(FilePath { shown: parent.clone(), absolute: parent }, "mkdir", e.kind)
+        }
+    }
+    check_stop(cancelled)?
+    let fd = std.sys.Fs.open(path.absolute, .Truncate) catch { e => fail file_problem(path, "open", e.kind) }
+    std.sys.Fs.write_all(fd, text) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail file_problem(path, "write", e.kind)
+        }
+    }
+    std.sys.Fs.close(move fd) catch { e => fail file_problem(path, "close", e.kind) }
+    check_stop(cancelled)?
+    piwire.ToolResult { text: "Successfully wrote to ${path.shown}" }
+}
+
+priv fn execute(call: piwire.Call, cwd: str, home: str, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { Problem } {
+    let args = validate(call)?
+    check_stop(cancelled)?
+    let path = target(args.path, cwd, home, call.name != "write", cancelled)?
+    check_stop(cancelled)?
+    if call.name == "write" { return write_file(path, args.content, cancelled)? }
+    if call.name == "edit" { return edit_file(path, args.edits, cancelled)? }
+    read_file(path, args.offset, args.limit, cancelled)?
+}
+
+/// Use a home directory captured by the caller before starting shareable tool workers.
+pub fn run_with_home(call: piwire.Call, cwd: str, home: str, cancelled: () -> bool, _update: str -> ()) -> piwire.ToolResult needs { std.sys.Fs } {
+    execute(call, cwd, home, cancelled) catch { Problem { message } => piwire.tool_error(message) }
+}
+
+pub fn run(call: piwire.Call, cwd: str, cancelled: () -> bool, update: str -> ()) -> piwire.ToolResult needs { std.sys.Fs } {
+    run_with_home(call, cwd, "", cancelled, update)
+}

@@ -1,0 +1,38 @@
+namespace piai
+
+test "OpenRouter empty malformed stop is an error; visible text is preserved" {
+    for text in ["", "  ", "kept"] {
+        let chat = Chat { provider: "openrouter" }
+        let raw = "{\"choices\":[{\"delta\":{\"content\":${piwire.quote(text)}},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}"
+        let _ = read_chunk(mut chat, "", raw, { _ => () })
+        let answer = finish_chat(chat, false, "", { _ => () })
+        if text == "kept" { assert answer.stop == "stop" && answer.text == text }
+        else { assert answer.stop == "error" && answer.error.contains("MALFORMED_RESPONSE") }
+    }
+}
+
+@timeout(ms: 8000)
+test "cancellation during EOF-only SSE frame or final tool callback clears calls" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for stop_at in ["toolcall_delta", "toolcall_end"] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let req = piwire.Request { model: "mini", base_url: "http://127.0.0.1:$port/v1", retries: 0, timeout_ms: 2000, messages: [r#"{"role":"user","content":"hello"}"#] }
+            let payload = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+            let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload"
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let task = fork { complete(req, { => stop.load(.Acquire) }, { data =>
+                    if piwire.field(data, "type") == stop_at { stop.store(true, .Release) }
+                }) }
+                let served = try reply(listener, raw)
+                let out = std.tasks.Task.join_ok(move task)
+                assert served.is_ok()
+                assert stop.load(.Acquire)
+                assert out.stop == "aborted" && out.calls.is_empty()
+            }
+            let _ = std.sync.Atomic.into_inner(move stop)
+        }
+    }
+}

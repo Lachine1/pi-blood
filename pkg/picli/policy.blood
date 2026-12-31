@@ -1,0 +1,44 @@
+// Apply the same user, project and invocation boundaries to dynamically registered tools.
+// A replacement list is not additive. A disabled tool must not reach the model or preflight.
+namespace picli
+
+priv fn filter_extra(mut o: piwire.Options, entries: Vec<str>) {
+    if entries.is_empty() || !entries.all(modifier) {
+        o.include_extra.clear()
+        o.exclude_extra.clear()
+        for name in entries { if !modifier(name) { o.include_extra.push(name.clone()) } }
+    }
+    for item in entries {
+        if !modifier(item) { continue }
+        let name = item[1..].clone()
+        if item.starts_with("+") {
+            o.exclude_extra.retain { v => v != name }
+            o.include_extra.push(name)
+        } else { o.exclude_extra.push(name) }
+    }
+}
+
+priv fn extra_policy(mut o: piwire.Options, f: Flags, cfg: Settings) fails { UsageError } {
+    if f.no_tools { o.include_extra.clear() }
+    else {
+        if cfg.user.get_view("defaultTools").is_some() { filter_extra(mut o, string_list(cfg.user, "defaultTools")?) }
+        if cfg.project.get_view("defaultTools").is_some() { filter_extra(mut o, string_list(cfg.project, "defaultTools")?) }
+    }
+    if f.tools is .Some(entries) { filter_extra(mut o, entries) }
+    o.exclude_extra.append_cloned(f.excluded)
+}
+
+pub fn permits(o: piwire.Options, name: str) -> bool {
+    o.include_extra.any({ pattern => wildcard(pattern, name) }) && !o.exclude_extra.any({ pattern => wildcard(pattern, name) })
+}
+
+// If the requested tool family is entirely absent, skip launching a local server at all.
+pub fn may_use_mcp(o: piwire.Options) -> bool {
+    if o.no_mcp || o.exclude_extra.any({ p => p == "*" || p == "mcp__*" }) { return false }
+    for pattern in o.include_extra {
+        if pattern.starts_with("mcp__") && (pattern.contains("*") || permits(o, pattern)) { return true }
+        let n = pattern.find("*") ?? pattern.len()
+        if n < pattern.len() && "mcp__".starts_with(pattern[..n]) { return true }
+    }
+    false
+}

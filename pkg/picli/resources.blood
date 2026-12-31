@@ -1,0 +1,367 @@
+namespace picli
+
+priv struct Markdown {
+    priv name: str = ""
+    priv description: str = ""
+    priv hidden: bool = false
+    priv body: str = ""
+}
+
+priv fn scalar(raw: str) -> str {
+    let value = raw.trim()
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return std.json.decode<str>(value) ?? value[1..value.len() - 1].clone()
+    }
+    if value.len() >= 2 && value.starts_with("'") && value.ends_with("'") {
+        return value[1..value.len() - 1].clone().replace("''", "'")
+    }
+    let comment = value.find(" #") ?? value.len()
+    value[..comment].clone().trim()
+}
+
+// Read just the scalar metadata Pi uses. No tag constructors, interpolation,
+// imports or other executable configuration. Keep plain Markdown intact.
+priv fn markdown(raw: str) -> Markdown {
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if !text.starts_with("---\n") { return Markdown { body: text } }
+    let end = text.find_from("\n---", 3) ?? text.len()
+    if end == text.len() { return Markdown { body: text } }
+    let doc = Markdown { body: text[end + 4..].clone().trim() }
+    if end <= 4 { return doc }
+    let lines = text[4..end].clone().split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line.starts_with("name:") { doc.name = scalar(line[5..].clone()) }
+        if line.starts_with("disable-model-invocation:") {
+            let key = "disable-model-invocation:"
+            doc.hidden = scalar(line[key.len()..].clone()) == "true"
+        }
+        if !line.starts_with("description:") { continue }
+        let description = scalar(line[12..].clone())
+        if description is "|" | "|-" | "|+" | ">" | ">-" | ">+" {
+            let sep = if description.starts_with("|") { "\n" } else { " " }
+            let parts: Vec<str> = []
+            while i < lines.len() && (lines[i].starts_with(" ") || lines[i].starts_with("\t") || lines[i].is_empty()) {
+                parts.push(lines[i].trim())
+                i += 1
+            }
+            doc.description = std.text.join(parts, sep).trim()
+        } else {
+            doc.description = description
+        }
+    }
+    doc
+}
+
+priv fn xml(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+priv fn prompt_description(text: str) -> str {
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if line.len() <= 60 { return line.clone() }
+        let short = line[..line.floor_char_boundary(60)]
+        return "$short..."
+    }
+    ""
+}
+
+priv struct Discovery {
+    priv skill: bool
+    priv names: Vec<str> = []
+    priv records: Vec<str> = []
+    priv visible: Vec<str> = []
+}
+
+priv fn add_markdown(mut items: Discovery, path: str, raw: str) {
+    let file = std.path.file_name(path) ?? ""
+    let doc = markdown(raw)
+    if items.skill {
+        if doc.description.trim().is_empty() { return }
+        if doc.name.is_empty() { doc.name = std.path.file_name(std.path.parent(path) ?? "") ?? "" }
+    } else {
+        doc.name = file.strip_suffix(".md") ?? file.clone()
+        if doc.description.is_empty() { doc.description = prompt_description(doc.body) }
+    }
+    if doc.name.is_empty() || items.names.contains(doc.name) { return }
+    items.names.push(doc.name.clone())
+    items.records.push("{\"name\":${piwire.quote(doc.name)},\"description\":${piwire.quote(doc.description)},\"path\":${piwire.quote(path)}}")
+    if items.skill && !doc.hidden {
+        let skill = "  <skill>\n    <name>${xml(doc.name)}</name>\n    <description>${xml(doc.description)}</description>"
+        skill.push("\n    <location>${xml(path)}</location>\n  </skill>")
+        items.visible.push(skill)
+    }
+}
+
+// Overrides belong to the scope that discovered the file. Resolve exact
+// paths relative to that scope, never as extra sources to walk.
+priv struct ResourceRules {
+    priv root: str = ""
+    priv globs: Vec<str> = []
+    priv enabled: Vec<str> = []
+    priv disabled: Vec<str> = []
+}
+
+priv fn resource_rules(root: str, entries: Vec<str>, home: str) -> ResourceRules {
+    let rules = ResourceRules { root: root.clone() }
+    for entry in entries {
+        if entry.len() < 2 || !(entry.byte(0) is '!' | '+' | '-') { continue }
+        let pattern = entry[1..].clone().replace("\\", "/")
+        if entry.starts_with("!") {
+            rules.globs.push(std.path.normalize(pattern))
+        } else if entry.starts_with("+") {
+            rules.enabled.push(absolute_path(root, pattern, home))
+        } else {
+            rules.disabled.push(absolute_path(root, pattern, home))
+        }
+    }
+    rules
+}
+
+// A single '*' stays in one path component. '**' consumes zero or more
+// components, without recursively enumerating possible matches.
+priv fn resource_glob(pattern: str, path: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return pattern == path }
+    let parts = pattern.split("/")
+    let names = path.split("/")
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while n < names.len() {
+        if p < parts.len() && parts[p] == "**" {
+            p += 1
+            star = p
+            retry = n
+        } else if p < parts.len() && match_segment(parts[p], names[n], true) {
+            p += 1
+            n += 1
+        } else if star != 0 {
+            retry += 1
+            n = retry
+            p = star
+        } else {
+            return false
+        }
+    }
+    while p < parts.len() && parts[p] == "**" { p += 1 }
+    p == parts.len()
+}
+
+priv fn glob_excluded(rules: ResourceRules, path: str) -> bool {
+    let name = std.path.file_name(path) ?? ""
+    let relative = std.path.relative(rules.root, path)
+    for pattern in rules.globs {
+        if !pattern.contains("/") {
+            if match_segment(pattern, name, true) { return true }
+        } else if resource_glob(pattern, relative) || resource_glob(pattern, path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resource_enabled(rules: ResourceRules, path: str) -> bool {
+    if rules.root.is_empty() { return true }
+    let dir = if path.ends_with("/SKILL.md") { std.path.parent(path) ?? "" } else { "" }
+    // Pi's precedence is independent of order: -path wins over +path over !glob.
+    if rules.disabled.contains(path) || rules.disabled.contains(dir) { return false }
+    if rules.enabled.contains(path) || rules.enabled.contains(dir) { return true }
+    if rules.globs.is_empty() { return true }
+    !glob_excluded(rules, path) && (dir.is_empty() || !glob_excluded(rules, dir))
+}
+
+// A SKILL.md is a leaf. Other Markdown files are only considered at the
+// top level. Prompt directories are never traversed recursively.
+priv fn discover(mut items: Discovery, path: str, depth: u64, explicit: bool, rules: ResourceRules) needs { std.sys.Fs } fails { UsageError } {
+    if depth > 32 { return }
+    let stat = std.sys.Fs.stat(path) catch {
+        _ => {
+            if explicit { fail UsageError { message: "Cannot access resource path: $path" } }
+            return
+        }
+    }
+    if stat.kind is .File && path.ends_with(".md") {
+        if !resource_enabled(rules, path) { return }
+        let text = file_text(path, false) catch {
+            _ => {
+                if explicit { fail UsageError { message: "Cannot read Markdown resource: $path" } }
+                return
+            }
+        }
+        add_markdown(mut items, path, text)
+        return
+    }
+    if !(stat.kind is .Dir) {
+        if explicit { fail UsageError { message: "Expected a Markdown file or directory: $path" } }
+        return
+    }
+    let entries = std.sys.Fs.list(path) catch {
+        _ => {
+            if explicit { fail UsageError { message: "Cannot list resource directory: $path" } }
+            return
+        }
+    }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
+        let child = std.path.join(path, entry.name)
+        if items.skill && entry.name == "SKILL.md" && entry.kind is .File {
+            discover(mut items, child, depth + 1, false, rules)?
+            return
+        }
+        if (depth == 0 && entry.kind is .File && entry.name.ends_with(".md")) || (items.skill && entry.kind is .Dir) {
+            paths.push(child)
+        }
+    }
+    paths.sort()
+    for child in paths { discover(mut items, child, depth + 1, false, rules)? }
+}
+
+priv fn discover_scope(mut items: Discovery, root: str, entries: Vec<str>, home: str, project: bool) needs { std.sys.Fs } fails { UsageError } {
+    if root.is_empty() { return }
+    let key = if items.skill { "skills" } else { "prompts" }
+    let rules = resource_rules(root, entries, home)
+    discover(mut items, std.path.join(root, key), 0, false, rules)?
+    let tree = std.path.parent(root) ?? root.clone()
+    for item in entries {
+        if item.starts_with("!") || modifier(item) { continue }
+        let path = absolute_path(root, item, home)
+        if project {
+            let actual: Option<str> = try std.path.resolve(path)
+            let .Some(real) = actual else { continue }
+            if !within(real, tree) { continue }
+        }
+        discover(mut items, path, 0, false, rules)?
+    }
+}
+
+priv fn collect(opts: piwire.Options, cfg: Settings, paths: Vec<str>, skill: bool) -> Discovery needs { std.sys.Fs } fails { UsageError } {
+    let items = Discovery { skill }
+    // Explicit paths work even when automatic discovery has been switched off.
+    for raw in paths {
+        let path = absolute_path(opts.cwd, raw, cfg.home)
+        discover(mut items, std.path.resolve(path) ?? path.clone(), 0, true, ResourceRules {})?
+    }
+    if (skill && opts.no_skills) || (!skill && opts.no_templates) { return items }
+    let key = if skill { "skills" } else { "prompts" }
+    let project = string_list(cfg.project, key)?
+    discover_scope(mut items, cfg.project_dir, project, cfg.home, true)?
+    if skill {
+        for dir in cfg.ancestors {
+            if dir == cfg.home { continue }
+            let agents = std.path.join(dir, ".agents")
+            if (try std.sys.Fs.stat(agents)) is .Ok(st) && st.kind is .Dir {
+                let rules = resource_rules(agents, project, cfg.home)
+                discover(mut items, std.path.join(agents, "skills"), 0, false, rules)?
+            }
+        }
+    }
+    discover_scope(mut items, opts.agent_dir, string_list(cfg.user, key)?, cfg.home, false)?
+    items
+}
+
+priv fn add_context(mut instructions: Vec<str>, mut paths: Vec<str>, dir: str) needs { std.sys.Fs } {
+    let names: Vec<str> = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+    for name in names {
+        let path = std.path.join(dir, name)
+        let text: Option<str> = try file_text(path, false)
+        if text is .Some(body) {
+            paths.push(path.clone())
+            instructions.push("<project_instructions path=\"${xml(path)}\">\n$body\n</project_instructions>")
+            return
+        }
+    }
+}
+
+priv fn context_text(mut opts: piwire.Options, cfg: Settings) -> str needs { std.sys.Fs } {
+    let instructions: Vec<str> = []
+    add_context(mut instructions, mut opts.context_paths, opts.agent_dir)
+    for dir in cfg.ancestors {
+        if dir != opts.agent_dir { add_context(mut instructions, mut opts.context_paths, dir) }
+    }
+    if instructions.is_empty() { return "" }
+    let blocks = std.text.join(instructions, "\n\n")
+    "<project_context>\nProject-specific instructions and guidelines:\n\n$blocks\n</project_context>"
+}
+
+priv fn default_system(name: str, agent: str, local: str, mut paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for dir in [local.clone(), agent.clone()] {
+        if dir.is_empty() { continue }
+        let path = std.path.join(dir, name)
+        let text: Option<str> = try file_text(path, false)
+        if text is .Some(body) {
+            paths.push(path)
+            return body
+        }
+    }
+    ""
+}
+
+priv fn prompt_input(value: str, cwd: str, home: str, mut paths: Vec<str>) -> str needs { std.sys.Fs } fails { UsageError } {
+    let path = absolute_path(cwd, value, home)
+    if !(std.sys.Fs.exists(path) ?? false) { return value.clone() }
+    let text = file_text(path, true) catch {
+        _ => fail UsageError { message: "Cannot read UTF-8 system prompt file: $path" }
+    }
+    paths.push(path)
+    text
+}
+
+priv fn skill_text(items: Discovery, tools: Vec<str>) -> str {
+    if items.visible.is_empty() || (!tools.contains("read") && !tools.contains("bash")) { return "" }
+    let reader = if tools.contains("read") { "the read tool" } else { "bash" }
+    let text = "<skills>\nThe following skills provide specialized instructions for specific tasks.\n"
+    text.push("Use $reader to load a skill's file when the task matches its description.\n")
+    text.push("Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n")
+    text.push(std.text.join(items.visible, "\n"))
+    text.push("\n</available_skills>\n</skills>")
+    text
+}
+
+priv fn initial_prompt(flags: Flags, cwd: str, home: str) -> str needs { std.sys.Fs } fails { UsageError } {
+    let out = ""
+    for raw in flags.files {
+        let path = absolute_path(cwd, raw, home)
+        let text = file_text(path, true) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail UsageError { message: "File not found: $path" }
+            _ => fail UsageError { message: "Cannot read UTF-8 text file (maximum 16 MiB): $path" }
+        }
+        if text.is_empty() { continue }
+        if text.contains("\0") { fail UsageError { message: "Expected UTF-8 text, not a binary attachment: $path" } }
+        out.push("<file name=\"${xml(path)}\">\n$text\n</file>\n")
+    }
+    if !flags.messages.is_empty() { out.push(flags.messages[0]) }
+    out
+}
+
+priv fn resources(mut opts: piwire.Options, flags: Flags, cfg: Settings) needs { std.sys.Fs } fails { UsageError } {
+    opts.prompt = initial_prompt(flags, opts.cwd, cfg.home)?
+    if flags.messages.len() > 1 { opts.additional_prompts = flags.messages.slice(1, flags.messages.len()) }
+    opts.system = if opts.system.is_empty() {
+        default_system("SYSTEM.md", opts.agent_dir, cfg.project_dir, mut opts.context_paths)
+    } else {
+        prompt_input(opts.system, opts.cwd, cfg.home, mut opts.context_paths)?
+    }
+    let append: Vec<str> = []
+    if flags.append.is_empty() {
+        let extra = default_system("APPEND_SYSTEM.md", opts.agent_dir, cfg.project_dir, mut opts.context_paths)
+        if !extra.is_empty() { append.push(extra) }
+    } else {
+        for item in flags.append { append.push(prompt_input(item, opts.cwd, cfg.home, mut opts.context_paths)?) }
+    }
+    if !opts.no_context {
+        let context = context_text(mut opts, cfg)
+        if !context.is_empty() { append.push(context) }
+    }
+    let skills = collect(opts, cfg, flags.skills, true)?
+    let visible = skill_text(skills, opts.tools)
+    if !visible.is_empty() { append.push(visible) }
+    opts.append_system = std.text.join(append, "\n\n")
+    opts.skills = skills.records
+    let templates = collect(opts, cfg, flags.templates, false)?
+    opts.templates = templates.records
+}

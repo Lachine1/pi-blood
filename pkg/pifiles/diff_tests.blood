@@ -1,0 +1,53 @@
+// edit-diff-window.test.ts: context and line deltas, repeated lines and large-file windows.
+namespace pifiles
+
+test "edit diff: separate hunks, four context lines, one skip marker per gap" {
+    provide { std.sys.MemFs } {
+        let before = ""
+        for n in 1..=600 { before.push("line $n\n") }
+        std.sys.write_text("f", before)?
+        let r = invoke("edit", r#"{"path":"f","edits":[{"oldText":"line 100\n","newText":"LINE 100\nextra\n"},{"oldText":"line 300\n","newText":"LINE 300\n"},{"oldText":"line 500\n","newText":"LINE 500\n"}]}"#, ".")
+        assert !r.is_error
+        assert piwire.raw(r.details, "firstChangedLine") == "100"
+        let diff = piwire.field(r.details, "diff")
+        assert diff.contains("-100 line 100\n+100 LINE 100\n+101 extra")
+        assert diff.contains("-300 line 300\n+301 LINE 300") && diff.contains("+501 LINE 500")
+        assert diff.count("...") == 4
+        assert !diff.contains("line 250") && diff.split("\n").len() < 50
+        let patch = piwire.field(r.details, "patch")
+        assert patch.contains("@@ -96,9 +96,10 @@")
+        assert patch.contains("@@ -296,9 +297,9 @@")
+        assert patch.contains("@@ -496,9 +497,9 @@")
+    }
+}
+
+test "edit diff: a repeated line next to a fuzzy replacement retains its own bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "replace me   \nafter   \n")?
+        let r = replace_at_path("f", "replace me\n", "after\n", ".")
+        assert std.sys.Fs.read_text("f")? == "after\nafter   \n"
+        assert piwire.field(r.details, "patch") == "--- f\n+++ f\n@@ -1,2 +1,2 @@\n-replace me   \n+after\n after   \n"
+    }
+}
+
+test "edit diff: a small change in 20MB uses local windows and global line numbers" {
+    let half = "${"x".repeat(99)}\n".repeat(100000)
+    let base = "${half}TARGET = 1\n$half"
+    let after = "${half}TARGET = 2\n$half"
+    let changes: Vec<Replacement> = [Replacement { start: half.len(), end: half.len() + 10, text: "TARGET = 2" }]
+    let details = edit_details("big.txt", base, after, changes)?
+    let diff = piwire.field(details, "diff")
+    assert diff.contains("-100001 TARGET = 1\n+100001 TARGET = 2")
+    assert diff.len() < 2048
+    assert piwire.raw(details, "firstChangedLine") == "100001"
+}
+
+test "edit diff: many inserted lines do not need a quadratic matrix or recursive backtracking" {
+    let inserted = "x\n".repeat(150000)
+    let changes: Vec<Replacement> = [Replacement { start: 0, end: 2, text: inserted.clone() }]
+    let details = edit_details("f", "a\nb\n", "${inserted}b\n", changes)?
+    let patch = piwire.field(details, "patch")
+    assert patch.starts_with("--- f\n+++ f\n@@ -1,2 +1,150001 @@\n-a\n+x\n")
+    assert patch.ends_with("+x\n b\n")
+    assert patch.count("+x\n") == 150000
+}

@@ -1,0 +1,38 @@
+namespace pishell
+
+// User bash output, unlike a tool's raw log, is displayed and stored as
+// sanitized text. Escape sequences can span any number of read boundaries.
+@derive(Copy)
+priv enum Escape { Text, Intro, Charset, Csi, Osc, OscEsc }
+
+priv fn sanitize(mut state: Escape, text: str) -> str {
+    let clean = ""
+    for c in text.chars() {
+        let n: u32 = c
+        match state {
+            .Text => {
+                if n == 0x1b { state = .Intro }
+                else if n == 0x9b { state = .Csi }
+                else if n == '\t' || n == '\n' || (n >= 32 && !(n >= 0xfff9 && n <= 0xfffb)) {
+                    std.text.push_char(mut clean, c)
+                }
+            }
+            .Intro => {
+                state = match n {
+                    '[' => .Csi
+                    ']' => .Osc
+                    '(' | ')' | '#' => .Charset
+                    _ => .Text
+                }
+            }
+            .Charset => { state = .Text }
+            .Csi => if n < 0x20 || n >= 0x40 { state = .Text }
+            .Osc | .OscEsc => {
+                if n == 7 || n == 0x9c || (state is .OscEsc && n == '\\') { state = .Text }
+                else if n == 0x1b { state = .OscEsc }
+                else { state = .Osc }
+            }
+        }
+    }
+    clean
+}

@@ -1,0 +1,230 @@
+namespace pishell
+
+priv fn request(name: str, args: str) -> piwire.Call {
+    piwire.Call { id: "fixture", name: name.clone(), args: args.clone() }
+}
+
+priv fn invoke(cwd: str, name: str, args: str) -> piwire.ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    run(request(name, args), cwd, { => false }, { _ => () })
+}
+
+test "schemas describe each supported call and reject unknown tools" {
+    for name in ["bash", "grep", "find", "ls"] {
+        let spec = schema(name)
+        assert piwire.field(spec, "name") == name
+        assert !piwire.field(spec, "description").is_empty()
+        let params = piwire.raw(spec, "parameters")
+        assert piwire.field(params, "type") == "object"
+        assert piwire.raw(params, "additionalProperties") == "false"
+    }
+    let params = piwire.raw(schema("bash"), "parameters")
+    assert piwire.raw(params, "required") == r#"["command"]"#
+    assert piwire.field(piwire.raw(piwire.raw(params, "properties"), "timeout"), "type") == "number"
+    assert schema("unknown") == ""
+}
+
+test "malformed arguments cannot start a process" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-validate")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for args in [
+            "null", "[]", "{", "{}", r#"{"command":true}"#,
+            r#"{"command":null}"#,
+            r#"{"command":"touch effect","timeout":null,"timeout":"1"}"#,
+            r#"{"command":"touch effect","timeout":"1 sec"}"#,
+            r#"{"command":"touch effect","timeout":"0"}"#,
+            r#"{"command":"touch effect","timeout":"2147483.648"}"#,
+            r#"{"command":"touch effect","timeout":"NaN"}"#,
+            r#"{"command":"touch effect","timeout":"1e999"}"#,
+            r#"{"command":"touch effect","timeout":false}"#,
+            r#"{"command":"touch effect","unknown":null}"#,
+            r#"{"command":"touch effect","timeout":0}"#,
+            r#"{"command":"touch effect","timeout":-0.1}"#,
+            r#"{"command":"touch effect","timeout":2147483.648}"#,
+            r#"{"command":"touch effect","timeout":1e999}"#,
+            r#"{"command":"touch effect","path":"."}"#,
+            r#"{"command":"touch effect\u0000true"}"#,
+            r#"{"command":"touch effect","command":"touch effect"}"#,
+            r#"{"command":"touch effect"} {}"#,
+        ] {
+            assert invoke(t.path(), "bash", args).is_error
+        }
+        let call = request("bash", r#"{"command":"touch effect"}"#)
+        assert run(call, t.path(), { => true }, { _ => () }).is_error
+        assert !std.sys.Fs.exists(t.join("effect")?)?
+    }
+}
+
+test "bash coerces numeric strings and omits an optional null before validation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-coerce")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert invoke(t.path(), "bash", r#"{"command":"printf ok","timeout":null}"#).text == "ok"
+        assert invoke(t.path(), "bash", r#"{"command":"printf ok","timeout":"1"}"#).text == "ok"
+        let timed = invoke(t.path(), "bash", r#"{"command":"sleep 1","timeout":" 8e-2 "}"#)
+        assert timed.is_error && timed.text == "Command timed out after 0.08 seconds"
+    }
+}
+
+test "bash uses cwd with stdin closed and combines streams in order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-basic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("local")?, "fixture\n")?
+        let args = r#"{"command":"read -r s < local; printf '%s' \"$s\"; printf warn >&2; printf end; if read -r s; then exit 9; fi"}"#
+        let partial = ""
+        let result = run(request("bash", args), t.path(), { => false }, { text => partial.push(text) })
+        assert result.text == "fixturewarnend"
+        assert !result.is_error && result.details == ""
+        assert partial == result.text
+        let silent = invoke(t.path(), "bash", r#"{"command":"true"}"#)
+        assert silent.text == "(no output)" && !silent.is_error
+        let missing = invoke(t.join("missing")?, "bash", r#"{"command":"true"}"#)
+        assert missing.is_error && missing.text.contains("Working directory does not exist")
+    }
+}
+
+test "nonzero and signal exits preserve output but report failure" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-status")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let failed = invoke(t.path(), "bash", r#"{"command":"echo out; exit 3"}"#)
+        assert failed.is_error
+        assert failed.text == "out\n\n\nCommand exited with code 3"
+        let killed = invoke(t.path(), "bash", r#"{"command":"kill -TERM $$"}"#)
+        assert killed.is_error && killed.text.ends_with("Command exited with code 143")
+    }
+}
+
+test "bash drains a split Unicode character then enforces a fractional timeout" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-timeout")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"printf '\\342'; sleep .02; printf '\\202\\254'; sleep 2","timeout":0.2}"#
+        let start = std.sys.Clock.now()
+        let partial = ""
+        let result = run(request("bash", args), t.path(), { => false }, { text => partial.push(text) })
+        assert result.is_error
+        assert result.text == "€\n\nCommand timed out after 0.2 seconds"
+        assert partial == "€"
+        assert std.sys.Clock.now() - start < 1500000000
+    }
+}
+
+// The shell and every child inherit descriptor 9. Reacquiring its lock proves
+// that even a silent descendant not writing the pipe released the descriptor.
+priv fn check_group_gone(t: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    assert std.sys.Fs.exists(t.join(".worker.lock")?)?
+    let lock = std.sys.Fs.lock_path_within(t.join("worker")?, std.time.millis(500))?
+    std.sys.Fs.Lock.release(move lock)
+    assert !std.sys.Fs.exists(t.join("leaked")?)?
+}
+
+test "a writing descendant cannot outlive the timeout after shell exit (11613)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-after-exit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"exec 9>.worker.lock; flock 9 || exit 42; (sleep 2; touch leaked) & (for i in {1..50}; do printf tick; sleep .02; done) & echo boom >&2; exit 3","timeout":0.18}"#
+        let result = invoke(t.path(), "bash", args)
+        assert result.is_error && result.text.contains("boom") && result.text.contains("tick")
+        assert result.text.contains("Command timed out after 0.18 seconds. The shell exited with code 3 after ")
+        assert result.text.ends_with("but background processes it started kept writing output until the timeout.")
+        check_group_gone(t)?
+    }
+}
+
+test "live cancellation interrupts an owned group immediately after partial output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-abort")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"exec 9>.worker.lock; flock 9 || exit 42; (sleep 2; touch leaked) & printf ready; wait; printf late"}"#
+        let stop = std.cell.Cell.new(false)
+        let result = run(request("bash", args), t.path(), { => stop.get() }, { chunk => stop.set(chunk.contains("ready")) })
+        assert result.is_error && result.text == "ready\n\nCommand aborted"
+        check_group_gone(t)?
+    }
+}
+
+test "bash keeps counting while dropping complete lines from the head" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-lines")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let result = invoke(t.path(), "bash", r#"{"command":"seq 4000"}"#)
+        let info = piwire.raw(result.details, "truncation")
+        assert !result.is_error && result.text.starts_with("2001\n2002\n")
+        assert result.text.contains("4000\n\n[Showing lines 2001-4000 of 4000.")
+        assert piwire.field(info, "truncatedBy") == "lines"
+        assert piwire.raw(info, "totalLines") == "4000"
+        assert piwire.raw(info, "outputLines") == "2000"
+        assert piwire.field(info, "content").ends_with("3999\n4000")
+    }
+}
+
+test "bash streams more than a pipeful and keeps a Unicode byte tail before blank lines" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-long")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"printf 'first\\n'; printf '€%.0s' {1..80000} >&2; printf 'END\\n\\n'"}"#
+        let result = invoke(t.path(), "bash", args)
+        let info = piwire.raw(result.details, "truncation")
+        assert !result.is_error && result.text.starts_with("€€")
+        assert result.text.contains("€END\n\n\n[Showing last 50.0KB of line 2 ")
+        assert !result.text.contains("�")
+        assert piwire.flag(info, "lastLinePartial")
+        assert piwire.field(info, "truncatedBy") == "bytes"
+        assert piwire.raw(info, "totalLines") == "3"
+        assert piwire.raw(info, "totalBytes") == "240011"
+        assert piwire.field(info, "content").len() <= 51200
+    }
+}
+
+test "timeout still fires when the running shell has closed both streams" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-closed")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let result = invoke(t.path(), "bash", r#"{"command":"exec 1>&- 2>&-; sleep 1","timeout":0.08}"#)
+        assert result.is_error && result.text == "Command timed out after 0.08 seconds"
+    }
+}
+
+test "batched progress retains every byte of chatty output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-progress")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"for i in {1..5000}; do printf 'line-%04d\\n' \"$i\"; done"}"#
+        let progress = ""
+        let updates: u64 = 0
+        let result = run(request("bash", args), t.path(), { => false }) { text =>
+            progress.push(text)
+            updates += 1
+        }
+        assert !result.is_error && result.text.starts_with("line-3001\n")
+        assert progress.len() == 50000 && progress.starts_with("line-0001\n") && progress.ends_with("line-5000\n")
+        assert updates > 0 && updates < 25
+    }
+}
+
+test "a quiet inherited descriptor is released on idle without waiting forever (5303)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-quiet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"exec 9>.worker.lock; flock 9 || exit 42; (sleep 2; touch leaked) & printf done; exit 0"}"#
+        let result = invoke(t.path(), "bash", args)
+        assert !result.is_error && result.text == "done"
+        check_group_gone(t)?
+    }
+}
+
+test "cancellation after leader exit stops background output without losing the tail" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pishell-late-cancel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let args = r#"{"command":"exec 9>.worker.lock; flock 9 || exit 42; (sleep 2; touch leaked) & (for i in {1..40}; do sleep .02; printf tick; done) & printf start; exit 0"}"#
+        let stop = std.cell.Cell.new(false)
+        let result = run(request("bash", args), t.path(), { => stop.get() }) { text =>
+            if text.contains("tick") { stop.set(true) }
+        }
+        assert result.is_error && result.text.starts_with("starttick") && result.text.ends_with("Command aborted")
+        check_group_gone(t)?
+    }
+}

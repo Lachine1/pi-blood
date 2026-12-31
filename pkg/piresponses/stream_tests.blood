@@ -1,0 +1,237 @@
+namespace piresponses
+
+priv const COMPLETED: str = r#"{"type":"response.completed","response":{"status":"completed"}}"#
+priv const START_CALL: str = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"","status":"in_progress"}}"#
+priv const END_CALL: str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a\"}","status":"completed"}}"#
+
+// Exercise exactly the POST callback's framing path, including split UTF-8,
+// split CRLF and the last event without a newline.
+priv fn replay(events: Vec<str>, mut seen: Vec<str>) -> piwire.Answer {
+    let s = Stream {}
+    let decoder = piai.Sse.new()
+    let bytes = std.bytes.of_str("data: ${std.text.join(events, "\r\n\r\ndata: ")}")
+    for i in 0..bytes.len() {
+        let more = feed(mut s, mut decoder, bytes[i..i + 1], i + 1 == bytes.len()) { e => seen.push(e.clone()) }
+        if !more { break }
+    }
+    finish(s, false, "") { e => seen.push(e.clone()) }
+}
+
+priv fn kinds(events: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in events { names.push(piwire.field(e, "type")) }
+    names
+}
+
+test "responses stream: summary, phase, refusal, encrypted replay backfill and usage" {
+    let seen: Vec<str> = []
+    let a = replay([
+        r#"{"type":"response.created","response":{"id":"resp_a","status":"in_progress"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_a","summary":[]}}"#,
+        r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_a","output_index":0,"delta":"First"}"#,
+        r#"{"type":"response.reasoning_summary_part.done","output_index":0}"#,
+        r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Next"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_a","summary":[{"type":"summary_text","text":"First"},{"type":"summary_text","text":"Next"}]}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_a","phase":"commentary","content":[],"status":"in_progress"}}"#,
+        r#"{"type":"response.content_part.added","item_id":"msg_a","output_index":1,"content_index":0,"part":{"type":"output_text","text":""}}"#,
+        r#"{"type":"response.output_text.delta","output_index":1,"item_id":"msg_a","delta":"hé "}"#,
+        r#"{"type":"response.output_text.delta","output_index":1,"item_id":"msg_a","delta":"😀"}"#,
+        r#"{"type":"response.output_text.done","output_index":1,"text":"hé 😀"}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_a","phase":"final_answer","content":[{"type":"output_text","text":"hé 😀","annotations":[]}]}}"#,
+        r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"msg_b"}}"#,
+        r#"{"type":"response.refusal.delta","output_index":2,"delta":" no"}"#,
+        r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"msg_b","content":[{"type":"refusal","refusal":" no"}]}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[{"type":"reasoning","id":"rs_a","encrypted_content":"opaque-blob"}],"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":3},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":27}}}"#
+    ], mut seen)
+    assert a.stop == "stop" && a.error.is_empty() && a.calls.is_empty()
+    assert a.text == "hé 😀 no" && a.thinking == "First\n\nNext"
+    assert kinds(seen) == ["thinking_start", "thinking_delta", "thinking_delta", "thinking_delta", "thinking_end", "text_start", "text_delta", "text_delta", "text_end", "text_start", "text_delta", "text_end"]
+    assert piwire.field(seen[2], "delta") == "\n\n" && piwire.field(seen[4], "content") == a.thinking
+    assert piwire.raw(seen[6], "contentIndex") == "1" && piwire.field(seen[6], "delta") == "hé "
+    assert piwire.raw(seen[11], "contentIndex") == "2" && piwire.field(seen[11], "content") == " no"
+    for e in seen { assert piwire.raw(e, "partial").is_empty() && !e.contains("opaque-blob") }
+    let blocks = piwire.vector(a.content)
+    assert blocks.len() == 3 && piwire.field(blocks[0], "thinking") == a.thinking
+    let sig = piwire.field(blocks[0], "thinkingSignature")
+    assert piwire.field(sig, "encrypted_content") == "opaque-blob" && piwire.vector(piwire.raw(sig, "summary")).len() == 2
+    assert piwire.field(blocks[1], "textSignature") == r#"{"v":1,"id":"msg_a","phase":"final_answer"}"#
+    let usage = std.json.Value.parse(a.usage)?
+    assert usage.get("input")?.as_u64() == .Some(15) && usage.get("output")?.as_u64() == .Some(7)
+    assert usage.get("cacheRead")?.as_u64() == .Some(2) && usage.get("cacheWrite")?.as_u64() == .Some(3)
+    assert usage.get("totalTokens")?.as_u64() == .Some(27) && usage.get("reasoning")?.as_u64() == .Some(5)
+    assert usage.get("cost")?.get("total")?.as_u64() == .Some(0)
+    let msg = "{\"role\":\"assistant\",\"provider\":\"openai\",\"api\":\"openai-responses\",\"model\":\"o3\",\"content\":${a.content}}"
+    let body = request_body(piwire.Request { api: "openai-responses", model: "o3", messages: [msg] })
+    assert body.contains("opaque-blob") && body.contains("final_answer") && !body.contains("thinkingSignature")
+}
+
+test "responses stream: interleaved calls, authoritative suffixes and first-appearance order" {
+    let seen: Vec<str> = []
+    let a = replay([
+        START_CALL,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{\"path\":"}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"ls","arguments":"{"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"}"}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"ls","namespace":"files","arguments":"{}"}}"#,
+        r#"{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_a","arguments":"{\"path\":\"a\"}"}"#,
+        END_CALL,
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a\"}"},{"type":"function_call","id":"fc_b","call_id":"call_b","name":"ls","arguments":"{}","namespace":"files"}]}}"#,
+        "[DONE]"
+    ], mut seen)
+    assert a.stop == "toolUse" && a.calls.len() == 2 && a.error.is_empty()
+    assert a.calls[0].id == "call_a|fc_a" && a.calls[0].name == "read" && a.calls[0].args == r#"{"path":"a"}"#
+    assert a.calls[1].id == "call_b|fc_b" && a.calls[1].name == "ls" && a.calls[1].args == "{}"
+    assert kinds(seen) == ["toolcall_start", "toolcall_delta", "toolcall_start", "toolcall_delta", "toolcall_delta", "toolcall_delta", "toolcall_end", "toolcall_end"]
+    assert piwire.field(seen[0], "id") == "call_a|fc_a" && piwire.field(seen[0], "toolName") == "read"
+    assert piwire.raw(seen[1], "contentIndex") == "0" && piwire.field(seen[1], "delta") == "{\"path\":"
+    assert piwire.raw(seen[4], "contentIndex") == "1" && piwire.field(seen[4], "delta") == "}"
+    assert piwire.raw(seen[5], "contentIndex") == "0" && piwire.field(seen[5], "delta") == "\"a\"}"
+    let blocks = piwire.vector(a.content)
+    assert blocks.len() == 2 && blocks[0] == piwire.call_json(a.calls[0]) && piwire.field(blocks[1], "namespace") == "files"
+    assert piwire.raw(seen[6], "toolCall") == blocks[0] && piwire.raw(seen[7], "toolCall") == blocks[1]
+    assert !a.content.contains("partialJson") && !piwire.array(seen).contains("partialJson")
+}
+
+test "responses stream: complete items without deltas still produce content; usage arithmetic saturates" {
+    let seen: Vec<str> = []
+    let a = replay([
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_x","summary":[],"content":[{"type":"reasoning_text","text":"summary"}]}}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_x","content":[{"type":"output_text","text":"text"}]}}"#,
+        r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_x","call_id":"call_x","name":"ls","arguments":"{}"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":5},"output_tokens":18446744073709551615}}}"#
+    ], mut seen)
+    assert a.stop == "toolUse" && a.calls.len() == 1 && a.text == "text" && a.thinking == "summary"
+    assert piwire.raw(a.usage, "input") == "0" && piwire.raw(a.usage, "totalTokens") == "18446744073709551615"
+    assert kinds(seen) == ["thinking_start", "thinking_delta", "thinking_end", "text_start", "text_delta", "text_end", "toolcall_start", "toolcall_delta", "toolcall_end"]
+    assert piwire.raw(seen[8], "contentIndex") == "2"
+}
+
+test "responses stream: errors, missing item completion and non-length incomplete turns suppress all calls" {
+    for end in [
+        "[DONE]", "not JSON", "null", r#"{"type":"error","message":"sensitive"}"#,
+        r#"{"type":"response.failed","response":{"error":{"message":"sensitive"}}}"#,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"sensitive"}}}"#,
+        r#"{"type":"response.completed","response":{"status":"failed"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","error":{"message":"sensitive"}}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{}"}]}}"#
+    ] {
+        let seen: Vec<str> = []
+        let a = replay([START_CALL, END_CALL, end.clone()], mut seen)
+        assert a.stop == "error" && !a.error.is_empty() && !a.error.contains("sensitive")
+        assert a.calls.is_empty() && !a.content.contains("toolCall") && !kinds(seen).contains("toolcall_end")
+    }
+    let seen: Vec<str> = []
+    let no_done = replay([START_CALL, r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}"#, COMPLETED], mut seen)
+    assert no_done.stop == "error" && no_done.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+    let no_terminal = replay([END_CALL], mut seen)
+    assert no_terminal.stop == "error" && no_terminal.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+}
+
+test "responses stream: length keeps partial text and usage but no complete or partial call" {
+    let seen: Vec<str> = []
+    let a = replay([
+        START_CALL, END_CALL,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1"}}"#,
+        r#"{"type":"response.output_text.delta","output_index":1,"delta":"part"}"#,
+        r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"read","arguments":"{"}}"#,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":12,"total_tokens":42}}}"#
+    ], mut seen)
+    assert a.stop == "length" && a.text == "part" && a.error.is_empty() && piwire.raw(a.usage, "totalTokens") == "42"
+    assert a.calls.is_empty() && !a.content.contains("toolCall") && !kinds(seen).contains("toolcall_end")
+}
+
+test "responses stream: no partial JSON repair, duplicate keys or ambiguous parallel slots" {
+    for args in ["", "null", "[]", "{", "{}x", r#"{"a":.5}"#, r#"{"k":1,"k":2}"#, r#"{"a":[{"k":1,"\u006b":2}]}"#, r#"{"s":"\uD800"}"#] {
+        let seen: Vec<str> = []
+        let bad = "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"read\",\"arguments\":${piwire.quote(args)}}}"
+        let a = replay([END_CALL, bad, COMPLETED], mut seen)
+        assert a.stop == "error" && a.calls.is_empty() && !a.content.contains("toolCall") && !kinds(seen).contains("toolcall_end")
+    }
+    for bad in [
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{}"}}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{}","status":"incomplete"}}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_b","name":"read","arguments":"{}"}}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":{}}}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"ls","arguments":"{}"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_other","delta":"{}"}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":42}"#,
+        r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_a","name":"ls","arguments":""}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"ls","arguments":""}}"#
+    ] {
+        let seen: Vec<str> = []
+        let a = replay([START_CALL, bad.clone(), END_CALL, COMPLETED], mut seen)
+        assert a.stop == "error" && a.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+    }
+}
+
+test "responses stream: aborts and transport errors cannot commit a finished tool" {
+    let s = Stream {}
+    let decoder = piai.Sse.new()
+    let seen: Vec<str> = []
+    let data = "event: response.output_item.done\ndata: $END_CALL\n\ndata: $COMPLETED\n\n"
+    let _ = feed(mut s, mut decoder, data, true) { e => seen.push(e.clone()) }
+    assert s.error.is_empty() && !kinds(seen).contains("toolcall_end")
+    let cancelled = finish(s, true, "") { e => seen.push(e.clone()) }
+    let broken = finish(s, false, "Transport failed") { e => seen.push(e.clone()) }
+    assert cancelled.stop == "aborted" && cancelled.calls.is_empty() && !cancelled.content.contains("toolCall")
+    assert broken.stop == "error" && broken.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+    let reading = Stream {}
+    let framing = piai.Sse.new()
+    let chunk = "data: $START_CALL\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"part\"}\n\n"
+    let more = feed(mut reading, mut framing, chunk, false) { e => seen.push(e.clone()) }
+    assert more && piwire.field(seen[seen.len() - 1], "delta") == "part"
+    let aborted = finish(reading, true, "", { _ => () })
+    assert aborted.stop == "aborted" && aborted.calls.is_empty() && aborted.text == "part"
+}
+
+test "responses stream: invalid UTF-8, named error events and response id changes fail closed" {
+    let s = Stream {}
+    let decoder = piai.Sse.new()
+    let bytes: Vec<u8> = [100, 97, 116, 97, 58, 255, 10, 10]
+    assert !feed(mut s, mut decoder, bytes, false, { _ => () })
+    assert finish(s, false, "", { _ => () }).stop == "error"
+    let failed = Stream {}
+    let frame = piai.Sse.new()
+    assert !feed(mut failed, mut frame, "event: error\ndata: sensitive\n\n", false, { _ => () })
+    assert !failed.error.is_empty() && !failed.error.contains("sensitive")
+    let seen: Vec<str> = []
+    let a = replay([
+        r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+        END_CALL, r#"{"type":"response.completed","response":{"id":"resp_2","status":"completed"}}"#
+    ], mut seen)
+    assert a.stop == "error" && a.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+}
+
+test "responses stream: conflicting metadata cannot authorize an otherwise valid call" {
+    for bad in [
+        r#"{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_a","name":"ls","arguments":"{\"path\":\"a\"}"}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"call_id":"call_b","delta":"{"}"#,
+        r#"{"type":"response.in_progress","response":{"status":"failed"}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_b","status":"in_progress"}}"#
+    ] {
+        let seen: Vec<str> = []
+        let a = replay([START_CALL, bad.clone(), END_CALL, COMPLETED], mut seen)
+        assert a.stop == "error" && a.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+    }
+    let seen: Vec<str> = []
+    let inconsistent = replay([
+        END_CALL,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_b","status":"completed","content":[]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a\"}"},{"type":"message","id":"msg_b","status":"incomplete","content":[]}]}}"#
+    ], mut seen)
+    assert inconsistent.stop == "error" && inconsistent.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+}
+
+test "responses stream: a terminal-only message is visible but a terminal-only function is not runnable" {
+    let seen: Vec<str> = []
+    let text = replay([r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"yes"}]}]}}"#], mut seen)
+    assert text.stop == "stop" && text.text == "yes" && kinds(seen) == ["text_start", "text_delta", "text_end"]
+    seen.clear()
+    let snapshot = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a\"}"}]}}"#
+    let tool = replay([snapshot.clone()], mut seen)
+    assert tool.stop == "error" && tool.calls.is_empty() && seen.is_empty()
+    let partial = replay([START_CALL, snapshot], mut seen)
+    assert partial.stop == "error" && partial.calls.is_empty() && !kinds(seen).contains("toolcall_end")
+}

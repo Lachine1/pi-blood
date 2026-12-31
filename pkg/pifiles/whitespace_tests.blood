@@ -1,0 +1,12 @@
+namespace pifiles
+
+test "Pi treats an empty normalized search in a b as ambiguous" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "a b")?
+        let call = piwire.Call { id: "1", name: "edit", args: r#"{"path":"f","edits":[{"oldText":" ","newText":"_"}]}"# }
+        let result = run(call, ".", { => false }, { _ => () })
+        assert result.is_error
+        assert result.text.contains("Found 2 occurrences")
+        assert std.sys.Fs.read_text("f")? == "a b"
+    }
+}

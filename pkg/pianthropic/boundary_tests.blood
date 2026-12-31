@@ -1,0 +1,13 @@
+namespace pianthropic
+
+test "error after Anthropic message_stop disqualifies all pending tools" {
+    let records: Vec<str> = [START, TEXT, STOP0, TOOL, fragment(1, "{}"), STOP1, reason("tool_use"), END]
+    let good: Vec<str> = []
+    let normal = replay(records, mut good)
+    assert normal.stop == "toolUse" && normal.calls.len() == 1
+    records.push(r#"{"type":"error","error":{"message":"private"}}"#)
+    let seen: Vec<str> = []
+    let out = replay(records, mut seen)
+    assert out.stop == "error" && out.calls.is_empty()
+    assert !out.error.contains("private") && !names(seen).contains("toolcall_end")
+}

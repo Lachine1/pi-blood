@@ -1,0 +1,220 @@
+// Pi v1.12.0 coding-agent: the session owner is the only writer of history and stdout.
+namespace pi
+
+priv struct App {
+    opts: piwire.Options
+    session: pistore.Session
+    agent: piagent.Agent
+    ui: piui.Screen
+    terminal: bool
+    home: str
+    pane: Pane = Pane {}
+    branch: str = ""
+    loaded_extensions: bool = false
+    mcp: str = ""
+    extras: Vec<str> = []
+    host: piext.Host = piext.closed("")
+    notice_id: u64 = 0
+    shell: UserBash = UserBash {}
+    scratch: str = ""
+    frames: piagent.Framer = piagent.Framer.new()
+    fragment: std.bytes.Bytes = std.bytes.Bytes.new()
+    script: Vec<str> = []
+    script_at: u64 = 0
+    last_draw: u64 = 0
+    last_input: u64 = 0
+    width: u64 = 80
+    height: u64 = 24
+    last_size: u64 = 0
+    cursor_deadline: u64 = 0
+    error: str = ""
+    eof: bool = false
+    quit: bool = false
+    interrupt: bool = false
+    signalled: u8 = 0
+    dirty: bool = true
+    auto_compact: bool = true
+    compact: Summary = Summary {}
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns < 0 { 0 } else { stamp.ns.to_u64() / 1000000 }
+}
+
+priv fn tool_definitions(names: Vec<str>) -> Vec<str> {
+    let schemas: Vec<str> = []
+    for name in names {
+        let data = pifiles.schema(name)
+        if data.is_empty() { data = pishell.schema(name) }
+        if !data.is_empty() { schemas.push(data) }
+    }
+    schemas
+}
+
+priv fn output(mut app: App, s: str) needs { std.sys.Stdio } {
+    if s.is_empty() { return }
+    std.sys.Stdio.write_out_no_sigpipe(s) catch {
+        e => { app.error = "stdout: ${e.kind.message()}" }
+    }
+}
+
+priv fn notice(mut app: App, text: str) {
+    piui.notice(mut app.ui, text)
+    app.dirty = true
+}
+
+priv fn notify(mut app: App, event: str) needs { std.sys.Stdio } {
+    if app.terminal { piui.observe(mut app.ui, event); app.dirty = true }
+    else if app.opts.mode == "rpc" || app.opts.mode == "json" { output(mut app, "$event\n") }
+}
+
+// Checkpoints can report a failed append to the caller and remain idle.
+// Ordinary message commits are required before the next effect, so fail closed.
+priv fn save_entry(mut app: App, body: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !app.error.is_empty() { return app.error.clone() }
+    let reason = pistore.append(mut app.session, body)
+    if reason.is_empty() { "" } else { "Saving session: $reason" }
+}
+
+priv fn persist(mut app: App, body: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let reason = save_entry(mut app, body)
+    if !reason.is_empty() { app.error = reason }
+}
+
+// Only message_end produces a durable entry. Never serialize stream deltas as history.
+priv fn flush(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let pending = piagent.take(mut app.agent)
+    for part in pending {
+        if !part.entry.is_empty() { persist(mut app, part.entry) }
+        if !app.error.is_empty() { return }
+        notify(mut app, part.event)
+    }
+}
+
+priv fn remember_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let prior = pistore.project(app.session, "")
+    if !prior.error.is_empty() { app.error = prior.error; return }
+    let fresh = prior.model.is_empty()
+    if fresh || app.opts.provider != prior.provider || app.opts.model != prior.model {
+        let provider = piwire.quote(app.opts.provider)
+        let model = piwire.quote(app.opts.model)
+        persist(mut app, "{\"type\":\"model_change\",\"provider\":$provider,\"modelId\":$model}")
+    }
+    if fresh || app.opts.thinking != prior.thinking {
+        let level = piwire.quote(app.opts.thinking)
+        persist(mut app, "{\"type\":\"thinking_level_change\",\"thinkingLevel\":$level}")
+    }
+}
+
+priv fn begin(mut app: App, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if app.shell.active { notice(mut app, "Wait for Bash or press Escape."); return }
+    if app.compact.active { notice(mut app, "Wait for compaction or press Escape."); return }
+    let expanded = picli.expand(app.opts, text)
+    if app.agent.phase != .Idle {
+        piagent.enqueue(mut app.agent, expanded, false)
+        return
+    }
+    app.interrupt = false
+    remember_settings(mut app)
+    if app.error.is_empty() && over_limit(app) {
+        let plan = checkpoint_plan(app.session, "", 20000)
+        if plan.active {
+            plan.then_prompt = .Some(expanded)
+            app.compact = plan
+            return
+        }
+    }
+    if app.error.is_empty() { piagent.start(mut app.agent, expanded, now()) }
+}
+
+priv fn initial_session(o: piwire.Options) -> pistore.Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if o.no_session { return pistore.create(o.cwd, "", o.session_id) }
+    let path = ""
+    if !o.fork_session.is_empty() || !o.session.is_empty() {
+        let hint = if o.fork_session.is_empty() { o.session.clone() } else { o.fork_session.clone() }
+        path = pistore.resolve(o.session_dir, hint)
+        if path.is_empty() { return pistore.Session { error: "Session not found or ambiguous: $hint" } }
+    } else if o.continue_recent || o.resume {
+        path = pistore.latest(o.session_dir, o.cwd)
+        if path.is_empty() && o.resume { return pistore.Session { error: "No saved session for this project" } }
+    } else if !o.session_id.is_empty() {
+        let existing = pistore.resolve(o.session_dir, o.session_id)
+        if !existing.is_empty() {
+            let old = pistore.load(existing)
+            if old.id == o.session_id { path = existing }
+        }
+    }
+    if path.is_empty() { return pistore.create(o.cwd, o.session_dir, o.session_id) }
+    let prior = pistore.load(path)
+    if !prior.error.is_empty() { return prior }
+    if !o.fork_session.is_empty() {
+        return pistore.fork_from(prior, prior.leaf, o.cwd, o.session_dir, o.session_id)
+    }
+    if !prior.cwd.is_empty() && std.path.normalize(prior.cwd) != o.cwd {
+        return pistore.Session { error: "Session belongs to ${prior.cwd}. Open it there or use --fork to work here." }
+    }
+    prior
+}
+
+priv fn prepare(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !app.opts.fixture.is_empty() {
+        let doc = std.sys.Fs.read_text(app.opts.fixture) catch {
+            std.sys.IoError { kind, .. } => {
+                app.error = "Cannot read the requested provider fixture: ${kind.message()}"
+                return
+            }
+            std.Malformed { .. } => {
+                app.error = "Expected a UTF-8 provider fixture"
+                return
+            }
+        }
+        if doc.trim().starts_with("[") { app.script = piwire.vector(doc) }
+        else {
+            for line in doc.split("\n") {
+                if !line.trim().is_empty() { app.script.push(line.trim()) }
+            }
+        }
+        if app.script.is_empty() { app.error = "Empty or malformed provider fixture"; return }
+        for step in app.script {
+            let item = std.json.Value.parse(step) ?? .Null
+            if !item.is_object() { app.error = "Provider fixture expects JSON objects"; return }
+        }
+    }
+    if !app.opts.name.is_empty() {
+        let name = piwire.quote(app.opts.name)
+        persist(mut app, "{\"type\":\"session_info\",\"name\":$name}")
+    }
+    if app.terminal { restore_ui(mut app) }
+}
+
+priv fn ui_commands(mut app: App) {
+    let names = app.host.commands.clone()
+    if !app.opts.extensions.is_empty() { names.push("reload") }
+    for item in app.opts.templates { names.push(piwire.field(item, "name")) }
+    for item in app.opts.skills { names.push("skill:${piwire.field(item, "name")}") }
+    piui.set_commands(mut app.ui, names)
+}
+
+priv fn ui_model(mut app: App) {
+    let info = model_info(app.opts)
+    piui.observe(mut app.ui, "{\"type\":\"model_changed\",\"model\":$info,\"autoCompactionEnabled\":${app.auto_compact}}")
+    app.dirty = true
+}
+
+priv fn restore_ui(mut app: App) {
+    let location = ui_cwd(app)
+    piui.reset_session(mut app.ui, location, app.opts.model)
+    piui.set_theme(mut app.ui, app.opts.theme)
+    ui_commands(mut app)
+    ui_model(mut app)
+    piui.observe(mut app.ui, "{\"type\":\"thinking_level_changed\",\"level\":${piwire.quote(app.opts.thinking)}}")
+    ui_startup(mut app)
+    for msg in app.agent.messages {
+        let line = "{\"type\":\"message_end\",\"message\":$msg}"
+        piui.observe(mut app.ui, line)
+    }
+    let name = pistore.session_name(app.session)
+    if !name.is_empty() { piui.observe(mut app.ui, "{\"type\":\"session_info_changed\",\"name\":${piwire.quote(name)}}") }
+    app.dirty = true
+}

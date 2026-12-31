@@ -1,0 +1,19 @@
+namespace piagent
+
+test "RPC framing splits on LF alone including across split UTF-8 and CRLF" {
+    let input = "one\r\n日本\u{2028}a\u{2029}b\nend"
+    for cut in 0..=input.len() {
+        let f = Framer {}
+        let bytes = std.bytes.of_str(input)
+        let lines = f.feed(bytes.view_of()[0..cut])
+        for t in f.feed(bytes.view_of()[cut..input.len()]) { lines.push(t.clone()) }
+        for t in f.finish() { lines.push(t.clone()) }
+        assert lines == ["one", "日本\u{2028}a\u{2029}b", "end"]
+    }
+}
+
+test "oversized lines cannot become a second command" {
+    let f = Framer { limit: 3 }
+    let lines = f.feed("zzzz{}\nok\n")
+    assert lines == ["", "ok"]
+}

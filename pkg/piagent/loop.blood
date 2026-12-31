@@ -1,0 +1,233 @@
+// Port of packages/agent/src/{agent-loop,agent}.ts. Only the owner mutates the state;
+// callers commit Output.entry before dispatching the next effect. See LICENSE.
+namespace piagent
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Model, Tools }
+
+pub struct Output {
+    pub event: str
+    pub entry: str = ""
+}
+
+pub struct Agent {
+    pub phase: Phase = .Idle
+    pub model: str
+    pub provider: str
+    pub api: str
+    pub thinking: str
+    pub system: Prompt
+    pub tools: Vec<str>
+    pub messages: Vec<str>
+    pub max_turns: u64
+    pub turn: u64 = 0
+    pub final_text: str = ""
+    pub fault: str = ""
+    pub aborted: bool = false
+    pub calls: Vec<piwire.Call> = []
+    pub sequential: bool = false
+    pub steering: Vec<str> = []
+    pub follow: Vec<str> = []
+    pub all_steering: bool = false
+    pub all_follow: bool = false
+    pub last_usage: str = piwire.EMPTY_USAGE
+    priv queued: Vec<Output> = []
+    priv run_start: u64 = 0
+    priv turn_start: u64 = 0
+    priv last_assistant: str = ""
+    pub results: Vec<str> = []
+    pub blocked: Vec<str> = []
+    pub started: Vec<bool> = []
+    priv committed: u64 = 0
+}
+
+pub fn new(opts: piwire.Options, tools: Vec<str>, messages: Vec<str>) -> Agent {
+    Agent {
+        model: opts.model.clone(), provider: opts.provider.clone(), api: opts.api.clone(), thinking: opts.thinking.clone(),
+        system: system_prompt(opts), tools: tools.clone(), messages: messages.clone(), max_turns: opts.max_turns
+    }
+}
+
+pub fn take(mut a: Agent) -> Vec<Output> { std.mem.take(mut a.queued) }
+
+priv fn event(mut a: Agent, move line: str) {
+    a.queued.push(Output { event: line })
+}
+
+priv fn commit(mut a: Agent, message: str, started: bool) {
+    if !started { event(mut a, "{\"type\":\"message_start\",\"message\":$message}") }
+    a.messages.push(message.clone())
+    a.queued.push(Output {
+        event: "{\"type\":\"message_end\",\"message\":$message}",
+        entry: "{\"type\":\"message\",\"message\":$message}"
+    })
+}
+
+priv fn assistant_message(a: Agent, value: piwire.Answer, now: u64) -> str {
+    let content = value.content.clone()
+    if content.is_empty() {
+        let blocks: Vec<str> = []
+        if !value.thinking.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${piwire.quote(value.thinking)}}") }
+        if !value.text.is_empty() { blocks.push(piwire.text_block(value.text)) }
+        for item in value.calls { blocks.push(piwire.call_json(item)) }
+        content = piwire.array(blocks)
+    }
+    let err = if value.error.is_empty() { "" } else { ",\"errorMessage\":${piwire.quote(value.error)}" }
+    let level = if value.stop == "pending" { "" } else { ",\"thinkingLevel\":${piwire.quote(a.thinking)}" }
+    let identity = "\"api\":${piwire.quote(a.api)},\"provider\":${piwire.quote(a.provider)},\"model\":${piwire.quote(a.model)}"
+    "{\"role\":\"assistant\",\"content\":$content,$identity,\"usage\":${value.usage},\"stopReason\":${piwire.quote(value.stop)},\"timestamp\":$now$err$level}"
+}
+
+priv fn add_user(mut a: Agent, text: str, now: u64) {
+    let message = "{\"role\":\"user\",\"content\":[${piwire.text_block(text)}],\"timestamp\":$now}"
+    commit(mut a, message, false)
+}
+
+priv fn declare_system(mut a: Agent, now: u64) {
+    let sys = system_delta(a.messages, a.tools, a.system, now)
+    if !sys.is_empty() { commit(mut a, sys, false) }
+}
+
+priv fn begin_model(mut a: Agent, now: u64) {
+    a.turn += 1
+    a.turn_start = now
+    a.phase = .Model
+    a.calls.clear()
+    a.results.clear()
+    a.started.clear()
+    a.committed = 0
+    let partial = assistant_message(a, piwire.Answer { stop: "pending" }, now)
+    event(mut a, "{\"type\":\"message_start\",\"message\":$partial}")
+}
+
+pub fn start(mut a: Agent, prompt: str, now: u64) {
+    if a.phase != .Idle { return }
+    a.run_start = a.messages.len()
+    a.aborted = false
+    a.fault.clear()
+    a.final_text.clear()
+    a.turn = 0
+    event(mut a, r#"{"type":"agent_start"}"#)
+    event(mut a, r#"{"type":"turn_start"}"#)
+    declare_system(mut a, now)
+    add_user(mut a, prompt, now)
+    if !a.steering.is_empty() {
+        let pending = take_queue(mut a.steering, a.all_steering)
+        changed_queue(mut a)
+        for input in pending { add_user(mut a, input, now) }
+    }
+    begin_model(mut a, now)
+}
+
+pub fn delta(mut a: Agent, update: str) {
+    if a.phase != .Model { return }
+    let kind = piwire.field(update, "type")
+    if kind == "" || kind == "start" || kind == "done" || kind == "error" { return }
+    event(mut a, "{\"type\":\"message_update\",\"usage\":${piwire.EMPTY_USAGE},\"assistantMessageEvent\":$update}")
+}
+
+priv fn string_array(items: Vec<str>) -> str {
+    let strings: Vec<str> = []
+    for item in items { strings.push(piwire.quote(item)) }
+    piwire.array(strings)
+}
+
+priv fn changed_queue(mut a: Agent) {
+    let pending = "\"steering\":${string_array(a.steering)},\"followUp\":${string_array(a.follow)}"
+    event(mut a, "{\"type\":\"queue_update\",$pending}")
+}
+
+pub fn enqueue(mut a: Agent, message: str, follow: bool) {
+    if follow { a.follow.push(message.clone()) } else { a.steering.push(message.clone()) }
+    changed_queue(mut a)
+}
+
+pub fn clear_pending(mut a: Agent) {
+    a.follow.clear()
+    a.steering.clear()
+    changed_queue(mut a)
+}
+
+priv fn settle(mut a: Agent) {
+    let recent = piwire.array(a.messages.slice(a.run_start, a.messages.len()))
+    event(mut a, "{\"type\":\"agent_end\",\"messages\":$recent,\"willRetry\":false}")
+    event(mut a, "{\"type\":\"agent_settled\",\"aborted\":${a.aborted}}")
+    a.phase = .Idle
+}
+
+priv fn take_queue(mut queue: Vec<str>, all_items: bool) -> Vec<str> {
+    if all_items { return std.mem.take(mut queue) }
+    if queue.try_remove(0) is .Some(s) { return [s] }
+    []
+}
+
+priv fn advance(mut a: Agent, now: u64) {
+    let last = a.last_assistant.clone()
+    let results = piwire.array(a.results)
+    event(mut a, "{\"type\":\"turn_end\",\"message\":$last,\"toolResults\":$results}")
+    let needs_more = !a.calls.is_empty() || !a.steering.is_empty() || !a.follow.is_empty()
+    if a.aborted || !a.fault.is_empty() || !needs_more {
+        settle(mut a)
+        return
+    }
+    if a.max_turns != 0 && a.turn >= a.max_turns {
+        a.fault = "Turn limit reached (${a.max_turns})"
+        settle(mut a)
+        return
+    }
+    let pending: Vec<str> = []
+    if !a.steering.is_empty() {
+        pending = take_queue(mut a.steering, a.all_steering)
+    } else if a.calls.is_empty() && !a.follow.is_empty() {
+        pending = take_queue(mut a.follow, a.all_follow)
+    }
+    if !pending.is_empty() { changed_queue(mut a) }
+    event(mut a, r#"{"type":"turn_start"}"#)
+    declare_system(mut a, now)
+    for input in pending { add_user(mut a, input, now) }
+    begin_model(mut a, now)
+}
+
+pub fn accept(mut a: Agent, value: piwire.Answer, now: u64) {
+    if a.phase != .Model { return }
+    let reply = value.clone()
+    let invalid: Vec<bool> = []
+    for item in mut reply.calls {
+        // Preserve real JSON values (including explicit null). A malformed byte
+        // sequence is represented as a string instead of breaking JSONL framing.
+        let parsed = try std.json.Value.parse(item.args)
+        if parsed is .Ok(obj) { invalid.push(!obj.is_object()) }
+        else {
+            invalid.push(true)
+            item.args = piwire.quote(item.args)
+        }
+    }
+    let message = assistant_message(a, reply, a.turn_start)
+    a.last_assistant = message.clone()
+    a.last_usage = reply.usage.clone()
+    a.final_text = reply.text.clone()
+    commit(mut a, message, true)
+    if reply.stop == "aborted" || reply.stop == "error" {
+        a.aborted = reply.stop == "aborted"
+        a.fault = if reply.error.is_empty() { reply.stop.clone() } else { reply.error.clone() }
+        advance(mut a, now)
+        return
+    }
+    if reply.calls.is_empty() { advance(mut a, now)
+        return }
+    a.calls = std.mem.take(mut reply.calls)
+    a.phase = .Tools
+    preflight(mut a, invalid, reply.stop == "length", now)
+}
+
+pub fn cancel(mut a: Agent, now: u64) {
+    if a.phase == .Idle { return }
+    if a.phase == .Model { accept(mut a, piwire.aborted(), now)
+        return }
+    a.aborted = true
+    a.fault = "Operation aborted"
+    for i in 0..a.calls.len() {
+        if a.results[i].is_empty() { tool_done(mut a, i, piwire.tool_error("Operation aborted"), 0, now) }
+    }
+    finish_tools(mut a, now)
+}

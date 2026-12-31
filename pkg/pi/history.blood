@@ -1,0 +1,146 @@
+// Session traversal is iterative: long chains of messages need no native recursion.
+namespace pi
+
+priv fn maybe_id(id: str) -> str { if id.is_empty() { "null" } else { piwire.quote(id) } }
+
+priv fn tree(s: pistore.Session) -> str {
+    let by_id: Map<str, u64> = Map.new()
+    let children: Vec<Vec<u64>> = [[]]
+    for i in 0..s.entries.len() {
+        let item = s.entries[i]
+        let parent = piwire.field(item, "parentId")
+        let idx = by_id.get(parent) ?? 0
+        let id = piwire.field(item, "id")
+        children[idx].push(i + 1)
+        children.push([])
+        by_id.insert(id, i + 1)
+    }
+    let ids: Vec<u64> = [0]
+    let offsets: Vec<u64> = [0]
+    let out = "["
+    while !ids.is_empty() {
+        let depth = ids.len() - 1
+        let curr = ids[depth]
+        let pos = offsets[depth]
+        if pos == children[curr].len() {
+            let _ = ids.try_remove(depth)
+            let _ = offsets.try_remove(depth)
+            out.push(if curr == 0 { "]" } else { "]}" })
+            continue
+        }
+        if pos != 0 { out.push(",") }
+        offsets[depth] += 1
+        let next = children[curr][pos]
+        ids.push(next)
+        offsets.push(0)
+        out.push("{\"entry\":${s.entries[next - 1]},\"children\":[")
+    }
+    out
+}
+
+priv fn history_info(s: pistore.Session, command: str, line: str) -> Reply {
+    let leaf = maybe_id(s.leaf)
+    if command == "get_tree" { return ok("{\"tree\":${tree(s)},\"leafId\":$leaf}") }
+    if command == "get_fork_messages" {
+        let prompts: Vec<str> = []
+        for entry in s.entries {
+            let msg = piwire.raw(entry, "message")
+            if piwire.role(msg) == .User {
+                let id = piwire.raw(entry, "id")
+                prompts.push("{\"entryId\":$id,\"text\":${piwire.quote(piwire.text(msg))}}")
+            }
+        }
+        return ok("{\"messages\":${piwire.array(prompts)}}")
+    }
+    let after = piwire.field(line, "since")
+    let found = piwire.raw(line, "since").is_empty()
+    let selected: Vec<str> = []
+    for entry in s.entries {
+        if found { selected.push(entry.clone()) }
+        else if piwire.field(entry, "id") == after { found = true }
+    }
+    if !found { return fail_command("Entry not found: $after") }
+    ok("{\"entries\":${piwire.array(selected)},\"leafId\":$leaf}")
+}
+
+priv fn count(usage: str, name: str) -> u64 {
+    std.num.min<u64>(std.num.parse_u64(piwire.raw(usage, name)) ?? 0, 1000000000000)
+}
+
+priv fn stats(app: App) -> str {
+    let users: u64 = 0
+    let assistants: u64 = 0
+    let calls: u64 = 0
+    let results: u64 = 0
+    let input: u64 = 0
+    let generated: u64 = 0
+    let read: u64 = 0
+    let write: u64 = 0
+    let cost: f64 = 0.0
+    for msg in app.agent.messages {
+        match piwire.role(msg) {
+            .User => { users += 1 }
+            .Assistant => {
+                assistants += 1
+                let usage = piwire.raw(msg, "usage")
+                input += count(usage, "input")
+                generated += count(usage, "output")
+                read += count(usage, "cacheRead")
+                write += count(usage, "cacheWrite")
+                let charge = std.num.parse_f64(piwire.raw(piwire.raw(usage, "cost"), "total")) ?? 0.0
+                if charge.is_finite() && charge >= 0.0 && charge < 10000000.0 { cost += charge }
+                for part in piwire.vector(piwire.raw(msg, "content")) {
+                    if piwire.field(part, "type") == "toolCall" { calls += 1 }
+                }
+            }
+            .ToolResult => { results += 1 }
+            _ => {}
+        }
+    }
+    let tokens = "{\"input\":$input,\"output\":$generated,\"cacheRead\":$read,\"cacheWrite\":$write,\"total\":${input + generated + read + write}}"
+    let totals = "\"userMessages\":$users,\"assistantMessages\":$assistants,\"toolCalls\":$calls,\"toolResults\":$results"
+    "{${session_fields(app.session)},$totals,\"totalMessages\":${app.agent.messages.len()},\"tokens\":$tokens,\"cost\":$cost}"
+}
+
+priv fn switch(mut app: App, action: str, arg: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dir = app.opts.session_dir.clone()
+    let cwd = app.opts.cwd.clone()
+    let selected = ""
+    let next = if action == "open" {
+        let path = if arg.is_empty() { pistore.latest(dir, cwd) } else { pistore.resolve(dir, arg) }
+        if path.is_empty() { return fail_command("No matching session") }
+        pistore.load(path)
+    } else if action == "clone" || action == "fork" {
+        let leaf = app.session.leaf.clone()
+        if action == "fork" {
+            let found = for entry in app.session.entries {
+                let msg = piwire.raw(entry, "message")
+                if piwire.role(msg) == .User && piwire.field(entry, "id") == arg {
+                    selected = piwire.text(msg)
+                    leaf = piwire.field(entry, "parentId")
+                    break true
+                }
+            } else { false }
+            if !found { return fail_command("Choose a user message entry to fork") }
+        } else if leaf.is_empty() { return fail_command("Cannot clone an empty session") }
+        if leaf.is_empty() { pistore.create(cwd, dir, "") }
+        else { pistore.fork_from(app.session, leaf, cwd, dir, "") }
+    } else if action == "tree" {
+        let chosen = app.session.clone()
+        let reason = pistore.select_leaf(mut chosen, arg)
+        if !reason.is_empty() { return fail_command(reason) }
+        chosen
+    } else { pistore.create(cwd, dir, "") }
+    if !next.error.is_empty() { return fail_command(next.error) }
+    if !next.cwd.is_empty() && std.path.normalize(next.cwd) != cwd { return fail_command("Open this session in its original project or use --fork") }
+    if app.opts.no_session && !next.path.is_empty() { return fail_command("Cannot switch to disk in --no-session mode") }
+    let context = pistore.project(next, "")
+    if !context.error.is_empty() { return fail_command(context.error) }
+    app.session = next
+    if !app.session.entries.is_empty() { restore_selection(mut app.opts, context) }
+    let schemas = active_tools(app)
+    app.agent = piagent.new(app.opts, schemas, context.messages)
+    if app.terminal { restore_ui(mut app) }
+    if action == "fork" { return ok("{\"cancelled\":false,\"text\":${piwire.quote(selected)}}") }
+    ok(r#"{"cancelled":false}"#)
+}

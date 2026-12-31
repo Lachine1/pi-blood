@@ -1,0 +1,136 @@
+namespace pi
+
+priv fn boundary_app(mode: str) -> App {
+    let opts = piwire.Options { model: "offline", provider: "portfixture", api: "faux", tui_mode: mode.clone(), cwd: "/test", tools: ["write"] }
+    let ui = piui.init(opts.cwd, opts.model, opts.tui_mode)
+    let agent = piagent.new(opts, tool_definitions(opts.tools), [])
+    App { opts, ui, agent, session: pistore.Session {}, terminal: true, home: "/test" }
+}
+
+test "worker drain records a completed write exactly once and aborts only the missing slot" {
+    provide { std.sys.Clock.Fixed } {
+        for quit in [false, true] {
+            let app = boundary_app("regular")
+            piagent.start(mut app.agent, "do the work", 1)
+            let args = r#"{"path":"f","content":"text"}"#
+            let a = piwire.Call { id: "missing", name: "write", args: args.clone() }
+            let b = piwire.Call { id: "done", name: "write", args }
+            piagent.accept(mut app.agent, piwire.Answer { calls: [a, b], stop: "toolUse" }, 2)
+            let _ = piagent.take(mut app.agent)
+            app.interrupt = !quit
+            app.quit = quit
+            apply_packet(mut app, .Progress { slot: 1, text: "ignore" })
+            apply_packet(mut app, .Done { slot: 1, value: piwire.ToolResult { text: "committed" }, ms: 11 })
+            apply_packet(mut app, .Done { slot: 1, value: piwire.tool_error("too late"), ms: 12 })
+            piagent.cancel(mut app.agent, 15)
+            assert app.agent.phase == .Idle && app.agent.aborted
+            assert piwire.flag(app.agent.results[0], "isError")
+            assert piwire.text(app.agent.results[1]) == "committed"
+            assert piwire.raw(app.agent.results[1], "durationMs") == "11"
+            let events: Vec<str> = []
+            for output in piagent.take(mut app.agent) {
+                let kind = piwire.field(output.event, "type")
+                assert kind != "tool_execution_update" && kind != "turn_start"
+                if kind == "tool_execution_end" { events.push(piwire.field(output.event, "toolCallId")) }
+            }
+            assert events == ["done", "missing"]
+        }
+    }
+}
+
+test "worker drain still ignores final model packets and partial data after cancellation" {
+    provide { std.sys.Clock.Fixed } {
+        let app = boundary_app("regular")
+        piagent.start(mut app.agent, "run", 1)
+        let _ = piagent.take(mut app.agent)
+        app.interrupt = true
+        let call = piwire.Call { id: "late", name: "write", args: r#"{"path":"f","content":"text"}"# }
+        apply_packet(mut app, .Delta(r#"{"type":"text_delta","delta":"ignore"}"#))
+        apply_packet(mut app, .Final(piwire.Answer { calls: [call], stop: "toolUse" }))
+        assert piagent.take(mut app.agent).is_empty() && app.agent.phase == .Model
+        piagent.cancel(mut app.agent, 12)
+        assert app.agent.aborted && app.agent.calls.is_empty()
+    }
+}
+
+// Exercise the owner, not just the decoder: actions consuming keys after the
+// switch must see the target session. The loose parser still exposes the raw
+// commands for callers that aren't executing them.
+priv fn switch_burst(mut app: App, text: str, expected: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let parser = app.ui.clone()
+    assert piui.feed(mut parser, text) == expected
+    app.opts.no_session = true
+    actions(mut app, text)
+    assert !app.session.id.is_empty() && app.session.path.is_empty()
+    assert app.agent.messages.is_empty() && app.agent.phase == .Idle && app.error.is_empty()
+}
+
+test "session reset preserves every parser split, including partial paste delimiters and UTF-8" {
+    let paste = "\x1b[200~first 猫\rsecond\x1b[201~"
+    for i in 0..=paste.len() {
+        if !paste.is_char_boundary(i) { continue }
+        let app = boundary_app("regular")
+        provide { std.sys.Host } { switch_burst(mut app, "/new\r${paste[..i]}", ["command:/new"]) }
+        assert piui.feed(mut app.ui, paste[i..]).is_empty()
+        assert piui.feed(mut app.ui, "\r") == ["submit:first 猫\nsecond"]
+    }
+}
+
+test "session reset keeps the current frame for teardown, without a redraw" {
+    for mode in ["regular", "fullscreen"] {
+        let app = boundary_app(mode)
+        assert piui.draw(mut app.ui, 90, 26).contains("\x1b[?2004h")
+        provide { std.sys.Host } { switch_burst(mut app, "/new\r\x04", ["command:/new", "exit"]) }
+        assert app.quit
+        let cleanup = piui.close(mut app.ui)
+        assert cleanup.contains("\x1b[?2004l") && cleanup.contains("\x1b[?25h")
+        assert piui.close(mut app.ui).is_empty()
+    }
+}
+
+test "session reset keeps a completed paste marker and trailing draft, not old history" {
+    let app = boundary_app("fullscreen")
+    let _ = piui.draw(mut app.ui, 96, 28)
+    piui.observe(mut app.ui, r#"{"type":"message_end","message":{"role":"user","content":"prior session"}}"#)
+    let text = "long".repeat(400)
+    provide { std.sys.Host } { switch_burst(mut app, "/new\r\x1b[200~$text\x1b[201~ after", ["command:/new"]) }
+    let frame = piui.draw(mut app.ui, 96, 28)
+    assert !frame.contains("\x1b[?2004h") && !frame.contains("prior session")
+    assert piui.feed(mut app.ui, "\r") == ["submit:$text after"]
+    assert piui.feed(mut app.ui, "\x1b[A\x1b[A\r") == ["submit:$text after"]
+}
+
+test "same-read Up after a session switch cannot recall a message from the previous conversation" {
+    for cmd in ["/new", "/clear"] {
+        let app = boundary_app("regular")
+        piui.observe(mut app.ui, r#"{"type":"message_end","message":{"role":"user","content":"prior session"}}"#)
+        provide { std.sys.Host } { switch_burst(mut app, "$cmd\r\x1b[A\x1b[A", ["command:$cmd"]) }
+        assert piui.feed(mut app.ui, "\r").is_empty()
+    }
+}
+
+test "a trailing Return in the very same read may not send recalled history to a new session" {
+    let app = boundary_app("fullscreen")
+    app.opts.no_session = true
+    piui.observe(mut app.ui, r#"{"type":"message_end","message":{"role":"user","content":"prior session"}}"#)
+    provide { std.sys.Host } { actions(mut app, "/new\r\x1b[A\x1b[A\r") }
+    assert !app.session.id.is_empty() && app.error.is_empty()
+    assert app.agent.phase == .Idle && app.agent.messages.is_empty() && app.session.entries.is_empty()
+}
+
+test "keys after the command are executed in the target editor, not thrown away" {
+    let app = boundary_app("fullscreen")
+    let _ = piui.feed(mut app.ui, "secret\x01\x0b")
+    provide { std.sys.Host } { switch_burst(mut app, "/new\x1b[13u\x19fresh\x1b[D!", ["command:/new"]) }
+    assert piui.feed(mut app.ui, "\r") == ["submit:fres!h"]
+}
+
+test "failed switch retains current session history for subsequent keys" {
+    let app = boundary_app("regular")
+    app.opts.no_session = true
+    piui.observe(mut app.ui, r#"{"type":"message_end","message":{"role":"user","content":"still here"}}"#)
+    provide { std.sys.Host } { actions(mut app, "/fork absent\r\x1b[A\x1b[A") }
+    assert app.session.id.is_empty() && app.error.is_empty()
+    assert piui.feed(mut app.ui, "\r") == ["submit:still here"]
+}

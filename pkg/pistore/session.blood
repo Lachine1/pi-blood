@@ -1,0 +1,203 @@
+namespace pistore
+
+/// Raw JSONL records; select a branch by leaf, never by truncating entries.
+pub struct Session {
+    pub id: str = ""
+    pub cwd: str = ""
+    pub path: str = ""
+    pub header: str = ""
+    pub leaf: str = ""
+    pub error: str = ""
+    pub entries: Vec<str> = []
+    pub state: State = State {}
+}
+
+/// Opaque bookkeeping, defaulted so a caller may project an in-memory Session literal.
+pub struct State {
+    priv by_id: Map<str, u64> = []
+    priv saved: Option<std.sys.Stat> = .None
+    priv migrated: bool = false
+}
+
+pub struct Projection {
+    pub messages: Vec<str> = []
+    // Parallel to messages; the original ID even when a context edit has changed the body.
+    pub origins: Vec<str> = []
+    pub provider: str = ""
+    pub model: str = ""
+    pub thinking: str = "off"
+    pub error: str = ""
+}
+
+priv fn utc_now() -> str needs { std.sys.Clock } {
+    // JS Date.toISOString() always uses exactly three fractional digits, even for :00.000.
+    let text = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
+    "${text[..23]}Z"
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id == "" { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if std.text.is_ascii_alnum(c) { continue }
+        if i == 0 || i + 1 == id.len() || !(c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+/// No filesystem effects until persistence is requested by an append. Empty dir stays in memory.
+pub fn create(cwd: str, dir: str, id: str) -> Session needs { std.sys.Clock, std.sys.Random } {
+    let key = id.clone()
+    if id == "" {
+        let uuid = std.Uuid.v7() catch {
+            std.os.Errno { .. } => return Session { error: "Cannot generate session id" }
+        }
+        key = uuid.text()
+    } else if !valid_id(id) {
+        return Session { error: "Session id must start and end with an alphanumeric character and contain only alphanumerics, '.', '-' or '_'" }
+    }
+    let stamp = utc_now()
+    let header = "{\"type\":\"session\",\"version\":3,\"id\":${piwire.quote(key)},\"timestamp\":\"$stamp\",\"cwd\":${piwire.quote(cwd)}}"
+    let path = ""
+    if dir != "" {
+        let base = stamp.replace(":", "-").replace(".", "-")
+        path = std.path.join(dir, "${base}_$key.jsonl")
+    }
+    Session { id: key, cwd: cwd.clone(), path, header }
+}
+
+priv fn new_entry_id(s: Session) -> str needs { std.sys.Random } fails { Invalid } {
+    let random = std.sys.Random.bytes(4) catch {
+        std.os.Errno { .. } => fail Invalid { reason: "Cannot generate session entry id" }
+    }
+    if random.len() != 4 { fail Invalid { reason: "Random generator returned too few bytes" } }
+    let seed = std.bytes.load_u32_le(random, 0).to_u64()
+    let data = std.bytes.Bytes.new()
+    // A repeated random draw (including from a deterministic test layer) must not reuse an id.
+    for offset in 0..=std.num.min<u64>(s.entries.len(), 0xffff_ffff) {
+        data.clear()
+        data.push_u32_be((seed + offset).to_u32())
+        let id = std.enc.hex_str(data)
+        if !contains_id(s, id) { return id }
+    }
+    fail Invalid { reason: "No available entry id" }
+}
+
+priv fn remember(mut s: Session, move line: str, move id: str) {
+    s.state.by_id.insert(id.clone(), s.entries.len())
+    s.entries.push(line)
+    s.leaf = id
+}
+
+/// Select the parent of the next append. An empty id selects the root before all entries.
+pub fn select_leaf(mut s: Session, id: str) -> str {
+    if s.error != "" { return s.error.clone() }
+    if id != "" && !contains_id(s, id) { return "Entry $id not found" }
+    s.leaf = id.clone()
+    ""
+}
+
+/// The most recent session_info is session-wide, not restricted to the active path.
+pub fn session_name(s: Session) -> str {
+    let i = s.entries.len()
+    while i > 0 {
+        i -= 1
+        if entry_type(s.entries[i]) == "session_info" { return piwire.field(s.entries[i], "name").trim() }
+    }
+    ""
+}
+
+/// Label changes are global bookmarks, even if they were written on a different branch.
+pub fn label(s: Session, target: str) -> str {
+    let i = s.entries.len()
+    while i > 0 {
+        i -= 1
+        let line = s.entries[i]
+        if entry_type(line) == "label" && piwire.field(line, "targetId") == target {
+            return piwire.field(line, "label")
+        }
+    }
+    ""
+}
+
+priv fn clean_title(text: str) -> str {
+    let parts: Vec<str> = []
+    for part in text.replace("\r", "\n").split("\n") {
+        if part != "" { parts.push(part.clone()) }
+    }
+    std.text.join(parts, " ").trim()
+}
+
+priv fn normalize_edit(s: Session, mut doc: std.json.Value) fails { Invalid } {
+    let target = field(doc, "targetId")
+    let pos = ancestor(s, s.leaf, target)?
+    let original = record(s.entries[pos])?
+    let kind = field(original, "type")
+    let role = nested_role(original, "message")
+    if kind != "custom_message" && !(kind == "message" && (role == "user" || role == "assistant" || role == "toolResult")) {
+        fail Invalid { reason: "Entry $target does not contribute editable model content" }
+    }
+    let replacement = member(doc, "replacement")
+    if !replacement.is_null() && (role == "assistant" || role == "toolResult") {
+        let content = edit_content(role, member(replacement, "content"))
+        put(mut replacement, "content", content)
+        put(mut doc, "replacement", replacement)
+    }
+}
+
+priv fn normalize_compaction(s: Session, mut doc: std.json.Value, id: str, stamp: str) fails { Invalid } {
+    let first = member(doc, "firstKeptEntryId")
+    if first.is_null() {
+        put(mut doc, "firstKeptEntryId", .Str(id.clone()))
+    } else {
+        let _ = ancestor(s, s.leaf, first.as_str() ?? "")?
+    }
+    if !has(doc, "systemMessage") {
+        let p = projection(s, "")?
+        let system = system_checkpoint(p.messages, stamp)
+        if !system.is_null() { put(mut doc, "systemMessage", system) }
+    }
+}
+
+priv fn prepare(s: Session, body: str) -> (str, str) needs { std.sys.Clock, std.sys.Random } fails { Invalid } {
+    if s.error != "" { fail Invalid { reason: s.error.clone() } }
+    if s.leaf != "" && !contains_id(s, s.leaf) { fail Invalid { reason: "Active leaf not found" } }
+    let doc = record(body)?
+    if has(doc, "id") || has(doc, "parentId") || has(doc, "timestamp") {
+        fail Invalid { reason: "The store generates id, parentId and timestamp" }
+    }
+    validate_payload(doc)?
+    let id = new_entry_id(s)?
+    let stamp = utc_now()
+    let kind = field(doc, "type")
+    if kind == "context_edit" {
+        normalize_edit(s, mut doc)?
+    } else if kind == "label" {
+        let target = field(doc, "targetId")
+        if !contains_id(s, target) { fail Invalid { reason: "Entry $target not found" } }
+    } else if kind == "compaction" {
+        normalize_compaction(s, mut doc, id, stamp)?
+    } else if kind == "session_info" {
+        let title = clean_title(field(doc, "name"))
+        put(mut doc, "name", .Str(title))
+    }
+    put(mut doc, "id", .Str(id.clone()))
+    put(mut doc, "parentId", parent_value(s.leaf))
+    put(mut doc, "timestamp", .Str(stamp))
+    (doc.encode(), id)
+}
+
+/// Validate and persist before committing the new leaf. Errors leave the live branch unchanged.
+pub fn append(mut s: Session, body: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (line, id) = prepare(s, body) catch { Invalid { reason } => return reason }
+    if s.path != "" {
+        let saved = persist(s, line) catch {
+            Invalid { reason } => return reason
+            std.sys.IoError { kind, .. } => return "Cannot append to ${s.path}: ${kind.message()}"
+        }
+        s.state.saved = .Some(saved)
+        s.state.migrated = false
+    }
+    remember(mut s, line, id)
+    ""
+}

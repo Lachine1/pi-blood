@@ -1,0 +1,154 @@
+// The subset of pi-schema's coercing validator used by these three TypeBox schemas.
+namespace pifiles
+
+priv struct Edit {
+    priv old: str
+    priv next: str
+}
+
+priv struct Arguments {
+    priv path: str = ""
+    priv content: str = ""
+    priv offset: f64 = 1.0
+    priv limit: Option<f64> = .None
+    priv edits: Vec<Edit> = []
+}
+
+priv fn number_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, n)
+    s
+}
+
+priv fn json_type(value: std.json.Value) -> str {
+    if value.is_str() { return "string" }
+    if value.is_object() { return "object" }
+    if value.is_array() { return "array" }
+    if value.is_bool() { return "boolean" }
+    if value.is_null() { return "null" }
+    if value.as_i64().is_some() { return "integer" }
+    "number"
+}
+
+// Like TypeBox, accept primitive conversions, but never stringify objects or arrays.
+priv fn required_text(doc: std.json.Value, key: str, prefix: str, mut errors: Vec<str>) -> str {
+    let .Some(v) = doc.get_view(key) else {
+        errors.push("  - $prefix$key: missing")
+        return ""
+    }
+    if v.as_str() is .Some(s) { return s }
+    if v.is_bool() || v.is_null() { return v.encode() }
+    if v.as_f64() is .Some(n) && n.is_finite() { return number_text(n) }
+    errors.push("  - $prefix$key: expected string, got ${json_type(v)}")
+    ""
+}
+
+priv fn parse_number(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(n) && n.is_finite() { return .Some(n) }
+    if v.as_bool() is .Some(b) { return .Some(if b { 1.0 } else { 0.0 }) }
+    let .Some(s) = v.as_str_view() else { return .None }
+    let digits = s.trim_view()
+    if digits.is_empty() || s.eq_ignore_ascii_case("false") { return .Some(0.0) }
+    if s.eq_ignore_ascii_case("true") { return .Some(1.0) }
+    if s.ends_with("n") && s.len() > 1 {
+        let k = std.num.parse_i64(s[..s.len() - 1]) ?? return .None
+        if k >= -9007199254740991 && k <= 9007199254740991 && "$k" == s[..s.len() - 1] { return .Some(k.to_f64()) }
+        return .None
+    }
+    let n = std.num.parse_f64(digits) ?? return .None
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn optional_number(doc: std.json.Value, key: str, mut errors: Vec<str>) -> Option<f64> {
+    let .Some(v) = doc.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if parse_number(v) is .Some(n) { return .Some(n) }
+    errors.push("  - $key: expected number, got ${json_type(v)}")
+    .None
+}
+
+priv fn single_edit(doc: std.json.Value) -> bool {
+    let .Some(old) = doc.get_view("oldText") else { return false }
+    let .Some(next) = doc.get_view("newText") else { return false }
+    old.is_str() && next.is_str()
+}
+
+priv fn add_edit(item: std.json.Value, i: u64, mut edits: Vec<Edit>, mut errors: Vec<str>) {
+    if !item.is_object() {
+        errors.push("  - edits.$i: expected object, got ${json_type(item)}")
+        return
+    }
+    let prefix = "edits.$i."
+    let old = required_text(item, "oldText", prefix, mut errors)
+    let next = required_text(item, "newText", prefix, mut errors)
+    edits.push(Edit { old, next })
+}
+
+priv fn add_edits(v: std.json.Value, legacy: bool, mut edits: Vec<Edit>, mut errors: Vec<str>) {
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) { add_edit(item, i, mut edits, mut errors) }
+        }
+    } else if !legacy || single_edit(v) {
+        add_edit(v, 0, mut edits, mut errors)
+    }
+}
+
+// prepareEditArguments accepts stringified arrays, a single object, and a top-level
+// oldText/newText pair. The latter is appended, never applied as a second mutation.
+priv fn edit_arguments(doc: std.json.Value, mut errors: Vec<str>) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    let legacy = single_edit(doc)
+    if doc.get_view("edits") is .Some(v) {
+        if v.as_str_view() is .Some(raw) {
+            let parsed = std.json.Value.parse(raw) ?? .Null
+            if parsed.is_array() || single_edit(parsed) {
+                add_edits(parsed, legacy, mut edits, mut errors)
+            } else {
+                add_edits(v, legacy, mut edits, mut errors)
+            }
+        } else {
+            add_edits(v, legacy, mut edits, mut errors)
+        }
+    } else if !legacy {
+        errors.push("  - edits: missing")
+    }
+    if legacy {
+        let i = edits.len()
+        add_edit(doc, i, mut edits, mut errors)
+    }
+    edits
+}
+
+priv fn validate(call: piwire.Call) -> Arguments fails { Problem } {
+    let name = call.name.clone()
+    if name != "read" && name != "write" && name != "edit" {
+        fail Problem { message: "Tool \"$name\" not found" }
+    }
+    let doc = std.json.Value.parse(call.args) ?? fail Problem { message: "Invalid arguments for tool \"$name\": Invalid JSON" }
+    let args = Arguments {}
+    let errors: Vec<str> = []
+    if !doc.is_object() {
+        errors.push("  - root: expected object, got ${json_type(doc)}")
+    } else {
+        args.path = required_text(doc, "path", "", mut errors)
+        if name == "read" {
+            args.offset = optional_number(doc, "offset", mut errors) ?? 1.0
+            args.limit = optional_number(doc, "limit", mut errors)
+        } else if name == "write" {
+            args.content = required_text(doc, "content", "", mut errors)
+        } else {
+            args.edits = edit_arguments(doc, mut errors)
+        }
+    }
+    if !errors.is_empty() {
+        let why = std.text.join(errors, "\n")
+        let received = std.json.format_pretty(doc.encode()) ?? call.args.clone()
+        fail Problem { message: "Validation failed for tool \"$name\":\n$why\n\nReceived arguments:\n$received" }
+    }
+    if name == "edit" && args.edits.is_empty() {
+        fail Problem { message: "Edit tool input is invalid. edits must contain at least one replacement." }
+    }
+    args
+}

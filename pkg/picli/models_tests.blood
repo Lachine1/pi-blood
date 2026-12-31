@@ -1,0 +1,162 @@
+namespace picli
+
+test "picli: first scoped model precedes catalog fallback but not a saved or explicit selection" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        let scope = "openai/gpt-4o:high,gpt-4o-mini:low"
+        let first = parse(["--models", scope.clone()], "/src")
+        assert first.error == "" && first.model == "gpt-4o" && first.thinking == "high"
+        assert first.models.len() == 2 && piwire.field(first.models[0], "id") == "gpt-4o"
+        assert parse(["--models", scope.clone(), "--thinking", "off"], "/src").thinking == "off"
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/settings.json", r#"{"defaultProvider":"openai","defaultModel":"gpt-4o-mini"}"#)?
+        let saved = parse(["--models", scope.clone()], "/src")
+        assert saved.error == "" && saved.model == "gpt-4o-mini" && saved.thinking == "low"
+        let explicit = parse(["--models", scope, "--model", "gpt-4o:medium"], "/src")
+        assert explicit.error == "" && explicit.model == "gpt-4o" && explicit.thinking == "medium"
+        assert parse(["--models", "missing*"], "/src").error.contains("--models")
+    }
+}
+
+test "picli: Anthropic and Responses use separate provider roots, adapters and keys" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "test-openai")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "test-anthropic")
+        std.sys.Fs.make_dir_all("/src/.pi")?
+        std.sys.write_text("/src/.pi/models.json", r#"{"providers":{"anthropic":{"baseUrl":"https://project.invalid"}}}"#)?
+        let claude = parse(["-a", "--provider", "anthropic", "--model", "sample:high"], "/src")
+        assert claude.error == "" && claude.provider == "anthropic" && claude.model == "sample"
+        assert claude.thinking == "high" && claude.api == "anthropic-messages"
+        assert claude.base_url == "https://api.anthropic.com" && claude.api_key == "test-anthropic"
+        assert !piwire.array(claude.models).contains("test-anthropic")
+        let responses = parse(["--api", "openai-responses", "--model", "openai/sample"], "/src")
+        assert responses.error == "" && responses.api == "openai-responses" && responses.provider == "openai"
+        assert responses.base_url == "https://api.openai.com/v1" && responses.api_key == "test-openai"
+        assert piwire.array(responses.models).contains("openai-responses")
+        assert !piwire.array(responses.models).contains("test-openai")
+        std.sys.Env.Test.set("ANTHROPIC_BASE_URL", "http://localhost:9513")
+        let proxy = parse(["--model", "anthropic/sample"], "/src")
+        assert proxy.error == "" && proxy.api == "anthropic-messages" && proxy.base_url == "http://localhost:9513"
+        assert help().contains("openai-responses") && help().contains("anthropic-messages")
+    }
+}
+
+test "picli: an endpoint override cannot silently redirect inherited credentials" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "test-openai")
+        let changed = parse(["--api", "openai-responses", "--base-url", "http://localhost:9000/v1"], "/src")
+        assert changed.error == "" && changed.api_key == ""
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/models.json", r#"{"providers":{"proxy":{"baseUrl":"http://proxy.invalid/v1","models":[{"id":"anthropic/sample"}]},"anthropic":{"models":[{"id":"other"}]}}}"#)?
+        let named = parse(["--model", "anthropic/sample"], "/src")
+        assert named.error == "" && named.provider == "anthropic" && named.api_key == ""
+        assert named.base_url == "https://api.anthropic.com" && named.api == "anthropic-messages"
+        let listed = parse(["--list-models", "anthropic/other"], "/src")
+        assert listed.error == "" && listed.models.len() == 1
+        assert piwire.field(listed.models[0], "api") == "anthropic-messages"
+        assert piwire.field(listed.models[0], "baseUrl") == "https://api.anthropic.com"
+    }
+}
+
+test "picli: CLI overrides provider, model, limits and environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("PI_OFFLINE", "yes")
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "http://127.0.0.1:9090/v1")
+        std.sys.Env.Test.set("OPENAI_MODEL", "demo")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "fake-test-env")
+        let env = parse([], "/src")
+        assert env.error == "" && env.offline
+        assert env.provider == "openai" && env.model == "demo"
+        assert env.base_url == "http://127.0.0.1:9090/v1" && env.api_key == "fake-test-env"
+        let cli = parse([
+            "--provider", "openai", "--model", "org/chat:high", "--api-key", "fake-test-cli",
+            "--base-url=http://localhost:1234/v1", "--max-turns", "7", "--timeout-ms", "2510",
+            "--max-tokens", "2000", "--retries", "0"
+        ], "/src")
+        assert cli.error == ""
+        assert cli.model == "org/chat" && cli.thinking == "high" && cli.api_key == "fake-test-cli"
+        assert cli.base_url == "http://localhost:1234/v1"
+        assert cli.max_turns == 7 && cli.timeout_ms == 2510 && cli.max_tokens == 2000 && cli.retries == 0
+        assert !piwire.array(cli.models).contains("fake-test-")
+        let explicit = parse(["--model", "openai/gpt-4o-mini:max", "--thinking", "low"], "/src")
+        assert explicit.model == "gpt-4o-mini" && explicit.thinking == "low"
+        assert parse(["--model", "demo:7b"], "/src").model == "demo:7b"
+        let local = parse(["--provider", "local", "--model", "test", "--base-url", "http://localhost/v1"], "/src")
+        assert local.error == "" && local.api_key == ""
+    }
+}
+
+test "picli: provider-scoped environment, URL safety and malformed references" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("PI_PROVIDER", "lab-server")
+        std.sys.Env.Test.set("PI_MODEL", "org/id:low")
+        std.sys.Env.Test.set("LAB_SERVER_BASE_URL", "http://localhost:13000/v1")
+        std.sys.Env.Test.set("LAB_SERVER_API_KEY", "test-key")
+        let lab = parse([], "/src")
+        assert lab.error == ""
+        assert lab.provider == "lab-server" && lab.model == "org/id" && lab.thinking == "low"
+        assert lab.base_url == "http://localhost:13000/v1" && lab.api_key == "test-key"
+        assert !piwire.array(lab.models).contains("test-key")
+        let bad = parse(["--base-url", "https://user:fake-password@example.invalid/v1"], "/src")
+        assert bad.error.contains("URL") && !bad.error.contains("fake-password")
+        assert parse(["--model", "openai/"], "/src").error.contains("--model")
+        assert parse(["--model", "/"], "/src").error.contains("--model")
+        assert parse(["--model", ":high"], "/src").error.contains("--model")
+    }
+}
+
+test "picli: settings, models.json, scoped matches and redacted catalog" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/other")
+        std.sys.Env.Test.set("LOCAL_KEY", "fake-hidden-test-value")
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/settings.json", r#"{"defaultProvider":"local","defaultModel":"family/a:7b","defaultThinkingLevel":"low","modelThinkingLevels":{"local/family/a:7b":"medium"},"sessionDir":"~/saved","tuiMode":"regular","retry":{"provider":{"timeoutMs":5000,"maxRetries":1}}}"#)?
+        std.sys.write_text("/cfg/models.json", r#"{"providers":{"local":{"baseUrl":"http://localhost:9001/v1","api":"openai-completions","apiKey":"${LOCAL_KEY}","headers":{"Authorization":"never-copy-this"},"models":[{"id":"family/a:7b","maxTokens":4000},{"id":"other","name":"2nd model"}]}}}"#)?
+        let cfg = parse(["--agent-dir", "/cfg"], "/src")
+        assert cfg.error == ""
+        assert cfg.agent_dir == "/cfg" && cfg.session_dir == "/user/saved" && cfg.tui_mode == "regular"
+        assert cfg.provider == "local" && cfg.model == "family/a:7b" && cfg.thinking == "medium"
+        assert cfg.api == "openai-completions" && cfg.base_url == "http://localhost:9001/v1"
+        assert cfg.api_key == "fake-hidden-test-value" && cfg.max_tokens == 4000
+        assert cfg.retries == 1 && cfg.timeout_ms == 5000
+        let listed = parse(["--agent-dir", "/cfg", "--list-models", "LOCAL"], "/src")
+        assert listed.error == "" && listed.action == "list-models" && listed.api_key == ""
+        assert listed.models.len() == 2
+        let data = piwire.array(listed.models)
+        assert !data.contains("apiKey") && !data.contains("LOCAL_KEY")
+        assert !data.contains("fake-hidden-test-value") && !data.contains("never-copy-this")
+        assert piwire.field(listed.models[0], "provider") == "local"
+        assert piwire.field(listed.models[0], "id") == "family/a:7b"
+        assert piwire.field(listed.models[0], "baseUrl") == "http://localhost:9001/v1"
+        let scoped = parse(["--agent-dir=/cfg", "--models", "local/oth*:high", "--tui-mode", "fullscreen"], "/src")
+        assert scoped.error == "" && scoped.provider == "local" && scoped.model == "other"
+        assert scoped.models.len() == 1 && scoped.thinking == "high" && scoped.tui_mode == "fullscreen"
+        let picked = parse(["--agent-dir", "/cfg", "--model", "local/family/a:7b:xhigh"], "/src")
+        assert picked.model == "family/a:7b" && picked.thinking == "xhigh"
+    }
+}
+
+test "picli: no implicit fixture, shell credentials, cross-provider key, or guessed ambiguous model" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/settings.json", r#"{"defaultProvider":"portfixture","defaultModel":"offline"}"#)?
+        assert parse([], "/src").error.contains("portfixture/offline")
+        std.sys.write_text("/cfg/settings.json", "{}")?
+        std.sys.write_text("/cfg/models.json", r#"{"providers":{"a":{"apiKey":"!echo never-run-this","baseUrl":"http://a/v1","models":[{"id":"shared"}]},"b":{"baseUrl":"http://b/v1","models":[{"id":"shared"}]}}}"#)?
+        let bad = parse(["--model", "a/shared"], "/src")
+        assert bad.error.contains("command") && !bad.error.contains("never-run-this") && bad.api_key == ""
+        let ambiguous = parse(["--model", "shared", "--api-key", "fake-cli"], "/src")
+        assert ambiguous.error.contains("ambiguous") && !ambiguous.error.contains("fake-cli")
+        let listed = parse(["--list-models"], "/src")
+        assert listed.error == "" && !piwire.array(listed.models).contains("never-run-this")
+        std.sys.write_text("/cfg/models.json", "not-json")?
+        assert parse(["--model", "demo"], "/src").error.contains("models.json")
+        assert parse(["--help"], "/src").error == ""
+    }
+}

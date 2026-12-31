@@ -1,0 +1,114 @@
+// The spellings used by Pi's readCandidates. Never vary the supplied working directory.
+namespace pifiles
+
+priv struct FilePath {
+    priv shown: str
+    priv absolute: str
+}
+
+priv fn file_url_path(href: str) -> str fails { Problem } {
+    let rest: view str = href[7..]
+    let slash = rest.find("/") ?? rest.len()
+    if slash > 0 && !rest[..slash].eq_ignore_ascii_case("localhost") {
+        fail Problem { message: "File URL host must be \"localhost\" or empty on linux" }
+    }
+    if slash == rest.len() { return "/" }
+    let end = std.num.min(rest.find("?") ?? rest.len(), rest.find("#") ?? rest.len())
+    if end < slash { fail Problem { message: "Invalid file URL" } }
+    let encoded: view str = rest[slash..end]
+    if encoded.contains("%2F") || encoded.contains("%2f") {
+        fail Problem { message: "File URL path must not include encoded / characters" }
+    }
+    let path = ""
+    std.url.decode_segment(encoded, mut path) catch { std.Malformed { .. } => fail Problem { message: "URI malformed" } }
+    path
+}
+
+priv fn file_url(path: str) -> str {
+    let out = "file://"
+    let segments = path.split("/")
+    for i in 0..segments.len() {
+        if i > 0 { out.push("/") }
+        std.url.encode_component(mut out, segments[i])
+    }
+    out.replace("%3A", ":")
+}
+
+priv fn placed(name: str, cwd: str, home: str) -> str fails { Problem } {
+    if name.contains("\0") { fail Problem { message: "The path must be a string without null bytes" } }
+    if name == "~" || name.starts_with("~/") {
+        if home.is_empty() { fail Problem { message: "Cannot expand ~ without a home directory. Please use an absolute path." } }
+        if name == "~" { return home.clone() }
+        return std.path.normalize("$home/${name[2..]}")
+    }
+    if std.path.is_abs(name) { return std.path.normalize(name) }
+    std.path.normalize(std.path.join(cwd, name))
+}
+
+priv fn unicode_space(c: u32) -> bool {
+    c == 0xa0 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn plain_spaces(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        if unicode_space(c) { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+priv fn screenshot_variant(path: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 4 <= path.len() {
+        if path.byte(at) == ' ' && path.byte(at + 3) == '.' && std.text.ascii_upper(path.byte(at + 2)) == 'M' {
+            let c = std.text.ascii_upper(path.byte(at + 1))
+            if c == 'A' || c == 'P' {
+                out.push(path[from..at])
+                out.push("\u{202f}")
+                from = at + 1
+            }
+        }
+        at += 1
+    }
+    out.push(path[from..])
+    out
+}
+
+priv fn add_variants(mut names: Vec<str>, path: str) {
+    let decomposed = normalize_unicode(path, false)
+    let forms: Vec<str> = [path.clone(), screenshot_variant(path), decomposed.clone(), path.replace("'", "’"), decomposed.replace("'", "’")]
+    for name in move forms {
+        if !names.contains(name) { names.push(name) }
+    }
+}
+
+// Probe with lstat: a directory or dangling link wins, and permission and ENOTDIR
+// failures on the first spelling must not redirect an edit to a different file.
+priv fn absent(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch { e => return e.kind is .NotFound }
+    false
+}
+
+priv fn target(raw: str, cwd: str, home: str, existing: bool, cancelled: () -> bool) -> FilePath needs { std.sys.Fs } fails { Problem } {
+    let url = raw.starts_with("file://")
+    let written = if url { file_url_path(raw)? } else { raw.clone() }
+    let first = FilePath { shown: raw.clone(), absolute: placed(written, cwd, home)? }
+    if !existing || !absent(first.absolute) { return first }
+    check_stop(cancelled)?
+    let names: Vec<str> = []
+    add_variants(mut names, written)
+    let plain = plain_spaces(written)
+    if plain != written { add_variants(mut names, plain) }
+    for name in names {
+        if name == written { continue }
+        let absolute = placed(name, cwd, home)?
+        check_stop(cancelled)?
+        if !absent(absolute) {
+            let shown = if url { file_url(name) } else { name.clone() }
+            return FilePath { shown, absolute }
+        }
+    }
+    first
+}

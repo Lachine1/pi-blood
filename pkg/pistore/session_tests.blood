@@ -1,0 +1,142 @@
+namespace pistore
+
+priv const QUESTION: str = r#"{"type":"message","message":{"role":"user","content":"hello","timestamp":42}}"#
+priv const ANSWER: str = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"original"}],"provider":"fixture","model":"offline","usage":{"totalTokens":22}}}"#
+
+priv fn edit(target: str, replacement: str) -> str {
+    "{\"type\":\"context_edit\",\"targetId\":${piwire.quote(target)},\"replacement\":$replacement}"
+}
+
+test "pistore: UUIDv7 header and TS filenames, explicit IDs cannot escape the directory" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let generated = create("/w", "", "")
+        assert generated.error == ""
+        assert generated.path == ""
+        assert std.Uuid.parse(generated.id)?.version() == 7
+        assert piwire.field(generated.header, "type") == "session"
+        assert piwire.raw(generated.header, "version") == "3"
+        assert piwire.field(generated.header, "timestamp") == "1970-01-01T00:00:00.000Z"
+        let s = create("/dir/é", "/logs", "abc-123_xyz.7")
+        assert s.path == "/logs/1970-01-01T00-00-00-000Z_abc-123_xyz.7.jsonl"
+        assert piwire.field(s.header, "id") == "abc-123_xyz.7"
+        assert piwire.field(s.header, "cwd") == "/dir/é"
+        let ids = ["-abc", "abc-", "_abc", "abc_", ".abc", "abc.", "../oops", "abc/def", "abc\\def", "abc def", "a\nb", "ü"]
+        for id in ids { assert create("/dir", "/logs", id).error != "" }
+    }
+}
+
+test "pistore: appending advances leaf and links nodes; moving leaf starts another branch or root" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/work", "", "custom-id")
+        assert append(mut s, QUESTION) == ""
+        let first = s.leaf.clone()
+        assert first.len() == 8
+        assert piwire.raw(s.entries[0], "parentId") == "null"
+        assert piwire.field(s.entries[0], "timestamp") == "1970-01-01T00:00:00.000Z"
+        assert piwire.raw(piwire.raw(s.entries[0], "message"), "timestamp") == "42"
+        assert append(mut s, ANSWER) == ""
+        let abandoned = s.leaf.clone()
+        assert abandoned != first
+        assert piwire.field(s.entries[1], "parentId") == first
+        assert select_leaf(mut s, first) == ""
+        assert append(mut s, r#"{"type":"future_type","opaque":{"amount":1.2020e-30,"tag":"open"}}"#) == ""
+        assert piwire.raw(s.entries[2], "opaque") == r#"{"amount":1.2020e-30,"tag":"open"}"#
+        assert piwire.field(s.entries[2], "parentId") == first
+        assert project(s, "").messages.len() == 1
+        assert project(s, abandoned).messages.len() == 2
+        let active = s.leaf.clone()
+        assert select_leaf(mut s, "missing") != ""
+        assert s.leaf == active
+        assert select_leaf(mut s, "") == ""
+        assert project(s, "").messages.is_empty()
+        assert append(mut s, QUESTION) == ""
+        assert piwire.raw(s.entries[3], "parentId") == "null"
+        assert project(s, "").messages.len() == 1
+    }
+}
+
+test "pistore: reject bad envelopes, invalid replacements and edits to non-ancestors without state change" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/work", "", "test")
+        let bodies = ["", "{", "{}", "null", "[]", r#"{"type":3}"#, r#"{"type":"session"}"#,
+            r#"{"type":"message"}"#, r#"{"type":"message","message":"not a JSON object"}"#,
+            r#"{"type":"model_change","timestamp":null}"#, r#"{"type":"x","parentId":null}"#,
+            r#"{"type":"custom","id":"injected"}"#, r#"{"type":"label","targetId":"missing"}"#,
+            r#"{"type":"session_info","name":{"would":"lose unknown metadata"}}"#,
+            r#"{"type":"message","type":"unknown","message":{"role":"user"}}"#]
+        for body in bodies { assert append(mut s, body) != "" }
+        assert s.entries.is_empty() && s.leaf == ""
+        assert append(mut s, QUESTION) == ""
+        let user = s.leaf.clone()
+        assert append(mut s, ANSWER) == ""
+        let assistant = s.leaf.clone()
+        assert append(mut s, edit(assistant, r#"{"content":"edited"}"#)) == ""
+        assert piwire.raw(s.entries[2], "replacement") == r#"{"content":[{"type":"text","text":"edited"}]}"#
+        assert piwire.text(project(s, "").messages[1]) == "edited"
+        assert select_leaf(mut s, user) == ""
+        assert append(mut s, edit(assistant, "null")) != ""
+        assert append(mut s, edit(user, "{}")) != ""
+        assert append(mut s, edit(user, r#"{"content":null}"#)) != ""
+        assert append(mut s, r#"{"type":"thinking_level_change","thinkingLevel":"low"}"#) == ""
+        let setup = s.leaf.clone()
+        assert append(mut s, edit(setup, "null")) != ""
+        assert s.entries.len() == 4 && s.leaf == setup
+        assert append(mut s, edit(user, "null")) == ""
+        assert project(s, "").messages.is_empty()
+    }
+}
+
+test "pistore: compaction retains no turns on null, checkpoints prompt and tool patches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/work", "", "test")
+        assert append(mut s, r#"{"type":"message","message":{"role":"system","content":"first","sections":{"old":"one","x":"gone"},"toolsAdded":[{"name":"a"},{"name":"b"}]}}"#) == ""
+        assert append(mut s, QUESTION) == ""
+        assert append(mut s, r#"{"type":"message","message":{"role":"system","content":"second","sections":{"x":null,"new":"two"},"toolsRemoved":[{"name":"a"}],"toolsAdded":[{"name":"c"}]}}"#) == ""
+        assert append(mut s, r#"{"type":"compaction","firstKeptEntryId":null,"summary":"checkpoint","tokensBefore":40}"#) == ""
+        assert piwire.field(s.entries[3], "firstKeptEntryId") == s.leaf
+        let p = project(s, "")
+        assert p.messages.len() == 2
+        assert piwire.text(p.messages[0]) == "first\n\nsecond"
+        assert piwire.raw(p.messages[0], "sections") == r#"{"old":"one","new":"two"}"#
+        assert piwire.raw(p.messages[0], "toolsAdded") == r#"[{"name":"b"},{"name":"c"}]"#
+        assert piwire.raw(p.messages[0], "timestamp") == "0"
+        assert piwire.field(p.messages[1], "summary") == "checkpoint"
+    }
+}
+
+test "pistore: labels and session titles use latest change, including clears" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/work", "", "test")
+        assert append(mut s, QUESTION) == ""
+        let target = s.leaf.clone()
+        assert append(mut s, "{\"type\":\"label\",\"targetId\":\"$target\",\"label\":\"first\"}") == ""
+        assert label(s, target) == "first"
+        assert append(mut s, r#"{"type":"session_info","name":"  keep\r\nthis\n\ntitle  "}"#) == ""
+        assert session_name(s) == "keep this title"
+        assert piwire.field(s.entries[2], "name") == "keep this title"
+        assert append(mut s, r#"{"type":"session_info","name":""}"#) == ""
+        assert append(mut s, "{\"type\":\"label\",\"targetId\":\"$target\"}") == ""
+        assert label(s, target) == "" && session_name(s) == ""
+    }
+}
+
+test "pistore: repeated random values do not cause id collisions or change earlier entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = create("/w", "", "fixed")
+        let ids: Set<str> = []
+        for _ in 0..5 {
+            let previous = s.leaf.clone()
+            assert append(mut s, QUESTION) == ""
+            assert ids.insert(s.leaf.clone())
+            assert piwire.field(s.entries[s.entries.len() - 1], "parentId") == previous
+        }
+        assert project(s, "").messages.len() == 5
+    }
+}
+
+namespace pistore.consumer
+
+test "pistore: a caller can project a constructed in-memory session" {
+    let s = pistore.Session { leaf: "a", entries: [r#"{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"from caller"}}"#] }
+    assert pistore.project(s, "").messages.len() == 1
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "piwire"
+    version: "0.1.1"
+    caps: []
+}

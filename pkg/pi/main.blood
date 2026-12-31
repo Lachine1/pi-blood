@@ -1,0 +1,149 @@
+// Linux/WSL console and the common run loop for print, JSON, TUI and duplex RPC.
+namespace pi
+
+priv fn version() -> str { "pi-blood 0.1.1 (Pi v1.12.0)" }
+
+priv fn report(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pi-blood: $reason")
+    1
+}
+
+priv fn models(opts: piwire.Options) -> str {
+    let s = ""
+    for m in opts.models {
+        let name = piwire.field(m, "id")
+        let family = piwire.field(m, "provider")
+        let api = piwire.field(m, "api")
+        s.push("$family/$name\t$api\n")
+    }
+    s
+}
+
+priv fn run(mut app: App, signals: std.sys.SignalWatcher) -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc, piai.Curl } {
+    let once = !app.terminal && app.opts.mode != "rpc"
+    if app.opts.mode == "json" {
+        let header = app.session.header.clone()
+        output(mut app, "$header\n")
+    }
+    let startup = load_extensions(mut app)
+    defer { piext.close(app.host) }
+    if !startup.is_empty() { return report(std.text.escape_term_hazards(startup)) }
+    if app.opts.mode != "rpc" && !app.opts.prompt.is_empty() {
+        let input = app.opts.prompt.clone()
+        if !extension_command(mut app, input) { begin(mut app, input) }
+    }
+    let following: u64 = 0
+    while true {
+        flush(mut app)
+        if !app.error.is_empty() || app.quit { break }
+        if app.shell.active {
+            user_shell(mut app, signals)
+            continue
+        }
+        if app.compact.active {
+            do_compaction(mut app, signals)
+            continue
+        }
+        if app.agent.phase != .Idle {
+            if app.interrupt {
+                piagent.cancel(mut app.agent, now())
+                continue
+            }
+            dispatch(mut app, signals)
+        } else {
+            app.interrupt = false
+            if app.opts.mode != "rpc" && following < app.opts.additional_prompts.len() && !app.agent.aborted && app.agent.fault.is_empty() {
+                let prompt = app.opts.additional_prompts[following].clone()
+                following += 1
+                if !extension_command(mut app, prompt) { begin(mut app, prompt) }
+                continue
+            }
+            if once || app.eof { break }
+            pump(mut app, signals, 40)
+        }
+    }
+    if app.signalled != 0 { return app.signalled }
+    if !app.error.is_empty() { return report(app.error) }
+    if once {
+        if !app.agent.fault.is_empty() { return report(app.agent.fault) }
+        if app.opts.mode == "text" {
+            let text = app.agent.final_text.clone()
+            if !text.is_empty() { output(mut app, "$text\n") }
+        }
+    }
+    if app.error.is_empty() { 0 } else { report(app.error) }
+}
+
+priv fn launch() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc, piai.Curl } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let args = std.os.args()
+    let opts = picli.parse(args, cwd)
+    if !opts.error.is_empty() { return report(opts.error) }
+    let info = match opts.action {
+        "help" => "${picli.help()}\n"
+        "version" => "${version()}\n"
+        "list-models" => models(opts)
+        _ => ""
+    }
+    if !opts.action.is_empty() {
+        std.sys.Stdio.write_out_no_sigpipe(info)?
+        return 0
+    }
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let terminal = opts.mode == "text" && !opts.print && stdin_tty && std.sys.Stdio.is_tty(1)
+    if !stdin_tty && opts.mode != "rpc" {
+        let bytes = std.sys.Stdio.read_all_bytes(16777216)?
+        let input = bytes.to_str() catch { std.Malformed { .. } => return report("Expected UTF-8 on stdin") }
+        if !input.is_empty() {
+            opts.prompt = if opts.prompt.is_empty() { input } else { "$input\n\n${opts.prompt}" }
+        }
+    }
+    if !terminal && opts.mode != "rpc" && opts.prompt.trim().is_empty() { return report("Supply a prompt or pipe text on stdin. See --help.") }
+    let session = initial_session(opts)
+    if !session.error.is_empty() { return report(session.error) }
+    let context = pistore.project(session, "")
+    if !context.error.is_empty() { return report(context.error) }
+    if !session.entries.is_empty() { restore_selection(mut opts, context) }
+    let agent = piagent.new(opts, tool_definitions(opts.tools), context.messages)
+    let ui = piui.init(opts.cwd, opts.model, opts.tui_mode)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let app = App { opts, session, agent, terminal, ui, home, scratch: std.sys.temp_dir() }
+    if terminal {
+        app.pane = probe_pane()
+        app.branch = display_branch(app.opts.cwd)
+        let indexed = !use_rgb(app.opts)
+        let main_buffer: piui.MainBuffer = if app.pane.exclusive { .Exclusive }
+            else if app.pane.reflows || reflowing_terminal() { .Reflow } else { .Shared }
+        let layout = piui.Layout {
+            hardware_cursor: app.opts.hardware_cursor, editor_padding: app.opts.editor_padding,
+            output_padding: app.opts.output_padding, hide_thinking: app.opts.hide_thinking
+        }
+        piui.set_terminal(mut app.ui, indexed, main_buffer, layout)
+    }
+    add_mcp(mut app)
+    if !app.error.is_empty() { return report(app.error) }
+    prepare(mut app)
+    if !app.error.is_empty() { return report(app.error) }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move signals)?
+    if !terminal { return run(mut app, signals) }
+    let fd = std.sys.Fs.open("/dev/stdin", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let saved = std.sys.Tty.raw_mode(fd)?
+    defer std.sys.Tty.restore(fd, saved)?
+    let full = app.opts.tui_mode == "fullscreen"
+    if full { output(mut app, "\x1b[?1049h\x1b[H") }
+    redraw(mut app, true)
+    let code = run(mut app, signals)
+    let cleanup = piui.close(mut app.ui)
+    output(mut app, cleanup)
+    if full { output(mut app, "\x1b[?1049l") }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, piai.Curl } {
+        launch() catch { e => report("${e.path}: ${e.kind.message()}") }
+    }
+}

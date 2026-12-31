@@ -1,0 +1,157 @@
+// Pi's prompt-templates.ts performs one pass over the template, not the
+// arguments. Quotes in user data are grouping syntax, never shell commands.
+namespace picli
+
+priv fn command_args(text: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let current = ""
+    let started = false
+    let quote: u8 = 0
+    let open: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        let next = std.text.decode_char(text, i)
+        if quote != 0 {
+            if byte == '\\' && i + 1 < text.len() && text.byte(i + 1) == quote {
+                current.push(text[i + 1..i + 2])
+                i += 1
+            } else if byte == quote {
+                quote = 0
+            } else {
+                current.push_char(next.c)
+            }
+        } else if !started && (byte == '\'' || byte == '"') {
+            started = true
+            quote = byte
+            open = i
+        } else if std.text.is_whitespace(next.c) {
+            if started {
+                args.push(current)
+                current = ""
+                started = false
+            }
+        } else {
+            current.push_char(next.c)
+            started = true
+        }
+        i += next.len
+        if quote != 0 && i == text.len() {
+            // A quote only opens a token. Re-read an unclosed one literally.
+            quote = 0
+            current = text[open..open + 1].clone()
+            i = open + 1
+        }
+    }
+    if started { args.push(current) }
+    args
+}
+
+priv fn decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn position(args: Vec<str>, target: str) -> str {
+    let n = std.num.parse_u64(target) ?? 0
+    if n == 0 || n > args.len() { return "" }
+    args[n - 1].clone()
+}
+
+priv fn braced(key: str, args: Vec<str>, all_args: str) -> Option<str> {
+    let sep = key.find(":-") ?? key.len()
+    if sep < key.len() {
+        let target: view str = key[..sep]
+        let value = if target == "@" || target == "ARGUMENTS" {
+            all_args.clone()
+        } else if decimal(target) {
+            position(args, target)
+        } else {
+            return .None
+        }
+        if value.is_empty() { return .Some(key[sep + 2..].clone()) }
+        return .Some(value)
+    }
+    if !key.starts_with("@:") { return .None }
+    let slice = key[2..].clone().split(":")
+    if slice.is_empty() || slice.len() > 2 || !decimal(slice[0]) { return .None }
+    let n = std.num.parse_u64(slice[0]) ?? std.u64.MAX
+    let start = if n == 0 { 0 } else { std.num.min(n - 1, args.len()) }
+    let end = args.len()
+    if slice.len() == 2 {
+        if !decimal(slice[1]) { return .None }
+        let count = std.num.parse_u64(slice[1]) ?? std.u64.MAX
+        end = start + std.num.min(count, args.len() - start)
+    }
+    .Some(std.text.join(args.slice(start, end), " "))
+}
+
+priv fn substitute(body: str, args: Vec<str>) -> str {
+    let all_args = std.text.join(args, " ")
+    let out = ""
+    let i: u64 = 0
+    while i < body.len() {
+        let dollar = body.find_from("$", i) ?? body.len()
+        out.push(body[i..dollar])
+        if dollar == body.len() { break }
+        i = dollar + 1
+        let rest: view str = body[i..]
+        if rest.starts_with("@") {
+            out.push(all_args)
+            i += 1
+        } else if rest.starts_with("ARGUMENTS") {
+            out.push(all_args)
+            i += "ARGUMENTS".len()
+        } else if i < body.len() && std.text.is_ascii_digit(body.byte(i)) {
+            let begin = i
+            while i < body.len() && std.text.is_ascii_digit(body.byte(i)) { i += 1 }
+            out.push(position(args, body[begin..i]))
+        } else {
+            if rest.starts_with("{") {
+                let end = body.find_from("}", i + 1) ?? body.len()
+                if end < body.len() && braced(body[i + 1..end].clone(), args, all_args) is .Some(value) {
+                    out.push(value)
+                    i = end + 1
+                    continue
+                }
+            }
+            out.push("$")
+        }
+    }
+    out
+}
+
+priv fn named_path(records: Vec<str>, name: str) -> str {
+    for record in records {
+        if piwire.field(record, "name") == name { return piwire.field(record, "path") }
+    }
+    ""
+}
+
+/// Expand only a template or /skill:name from this invocation's resolved list.
+/// Unknown commands and resources that have disappeared pass through unchanged.
+pub fn expand(opts: piwire.Options, prompt: str) -> str needs { std.sys.Fs } {
+    if !prompt.starts_with("/") || prompt.len() == 1 { return prompt.clone() }
+    let end: u64 = 1
+    while end < prompt.len() {
+        let next = std.text.decode_char(prompt, end)
+        if std.text.is_whitespace(next.c) { break }
+        end += next.len
+    }
+    let cmd: view str = prompt[1..end]
+    let tail: view str = prompt[end..]
+    let skill = cmd.starts_with("skill:")
+    let path = if skill { named_path(opts.skills, cmd[6..]) } else { named_path(opts.templates, cmd) }
+    if path.is_empty() { return prompt.clone() }
+    let content: Option<str> = try file_text(path, false)
+    let .Some(text) = content else { return prompt.clone() }
+    let doc = markdown(text)
+    if !skill { return substitute(doc.body, command_args(tail)) }
+    let base = std.path.parent(path) ?? ""
+    let out = "<skill name=\"${xml(cmd[6..].clone())}\" location=\"${xml(path)}\">\nReferences are relative to $base.\n\n${doc.body.trim()}\n</skill>"
+    if !tail.trim().is_empty() { out.push("\n\n${tail.trim()}") }
+    out
+}

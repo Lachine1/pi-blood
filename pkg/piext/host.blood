@@ -1,0 +1,128 @@
+// Opt-in adapter, never an extension discovery path. An extension has the
+// user's local permissions; the separate process is not a security sandbox.
+namespace piext
+
+/// Open, call and close on the owning thread. Copies refer to the same child.
+/// Schemas are Pi tool JSON documents; commands are bare names without '/'.
+pub struct Host {
+    pub error: str = ""
+    pub schemas: Vec<str> = []
+    pub commands: Vec<str> = []
+    priv token: u64 = 0
+}
+
+/// No process. Empty reason means disabled, a failed load always blocks hooks.
+pub fn closed(reason: str) -> Host { Host { error: reason.clone() } }
+
+priv struct Session {
+    child: std.sys.IoChild
+    seq: u64 = 0
+    notices: Vec<str> = []
+}
+
+priv fn end_session(move s: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+/// Idempotent even through stale copies. Abort reaps the leader and signals
+/// the whole owned group, including any children started by the extension.
+pub fn close(h: Host) needs { std.sys.Process } {
+    if h.token == 0 { return }
+    let slot = std.hot.try_box_into_inner<Session>(h.token)
+    match move slot {
+        .Some(s) => end_session(move s)
+        .None => {}
+    }
+}
+
+/// Take notices from the last open/before/run. Commands return them directly.
+pub fn take_notices(h: Host) -> Vec<str> {
+    std.hot.try_with_box_mut<Session, Vec<str>>(h.token, { s => std.mem.take(mut s.notices) }) ?? []
+}
+
+priv fn ask(h: Host, move req: Request, cancelled: () -> bool) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    if !h.error.is_empty() { return Reply { seq: 0, kind: "error", text: h.error.clone() } }
+    if cancelled() { return fatal("operation aborted") }
+    let ticket = std.hot.try_box_lease(h.token, std.hot.box_key<Session>())
+    match move ticket {
+        .Busy => fatal("already handling a request")
+        .Invalid => fatal("unavailable or closed; reload extensions")
+        .Claimed((lease, s)) => {
+            s.seq += 1
+            req.seq = s.seq
+            let out = exchange(mut s.child, req, cancelled)
+            if out.kind == "fatal" {
+                // Never reuse a desynchronized stream after cancellation, EOF,
+                // a timeout, or a malformed/mismatched frame.
+                std.hot.box_retire(move lease)
+                end_session(move s)
+            } else {
+                s.notices = std.mem.take(mut out.notices)
+                std.hot.box_restore(move lease, move s)
+            }
+            out
+        }
+    }
+}
+
+/// The caller selects a trusted loader, not a file discovered in the project.
+/// Empty paths do not consult the filesystem, start Node or require a loader.
+pub fn open(loader: str, paths: Vec<str>, cwd: str) -> Host needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if paths.is_empty() { return Host {} }
+    let script = std.sys.Fs.resolve(loader) catch { e => return Host { error: "Extension loader: $e" } }
+    let entry = std.sys.Fs.stat(script) catch { e => return Host { error: "Extension loader: $e" } }
+    if !(entry.kind is .File) { return Host { error: "Extension loader is not a file: $script" } }
+    // POSIX exec, not a shell-built command: all paths are argv or JSON data.
+    // Preserve the control pipe as fd 3, then discard stdout AND stderr at
+    // descriptor level. Even writeSync(1, ...) can't forge an allow response.
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", r#"exec node "$@" 3>&1 >/dev/null"#, "piext", "--no-warnings", "--experimental-strip-types", "--no-global-search-paths", "--", script]
+    cmd.env = .Some(["PATH=/usr/local/bin:/usr/bin:/bin"])
+    std.sys.in_dir(mut cmd, cwd)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => return Host { error: "Cannot start extension host: $e" } }
+    let allocated = std.hot.try_box_new(Session { child })
+    let token = match move allocated {
+        .Ok(key) => key
+        .Err(s) => {
+            end_session(move s)
+            return Host { error: "Cannot allocate extension host" }
+        }
+    }
+    let h = Host { token }
+    let reply = ask(h, Request { op: "open", paths: paths.clone() }, { => false })
+    if reply.kind != "ready" {
+        close(h)
+        return Host { error: reply.text }
+    }
+    for schema in reply.schemas { h.schemas.push(schema.encode()) }
+    h.commands = reply.commands
+    h
+}
+
+priv fn tool_request(op: str, call: piwire.Call) -> Request {
+    Request { op: op.clone(), id: call.id.clone(), name: call.name.clone(), args: call.args.clone() }
+}
+
+/// Only an explicit allow response permits execution on an enabled host.
+pub fn before(h: Host, call: piwire.Call, cancelled: () -> bool) -> str needs { std.sys.Process, std.sys.Clock } {
+    if h.token == 0 && h.error.is_empty() { return "" }
+    let out = ask(h, tool_request("before", call), cancelled)
+    if out.kind == "allow" { return "" }
+    if out.text.trim().is_empty() { return "Blocked by extension" }
+    out.text
+}
+
+pub fn run(h: Host, call: piwire.Call, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Process, std.sys.Clock } {
+    let out = ask(h, tool_request("run", call), cancelled)
+    if out.kind != "tool" { return piwire.tool_error(out.text) }
+    let .Some(content) = out.content else { return piwire.tool_error("Missing extension tool content") }
+    let details = if out.details is .Some(d) { d.encode() } else { "" }
+    piwire.ToolResult { text: out.text, content: std.json.encode(content), details, is_error: out.is_error }
+}
+
+pub fn command(h: Host, name: str, args: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let req = Request { op: "command", name: name.clone(), args: args.clone() }
+    ask(h, req, { => false }).text
+}

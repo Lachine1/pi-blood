@@ -1,0 +1,145 @@
+// One stdio child per operation. An absolute budget covers initialization, all
+// list pages, partial writes and a possible call. Notifications cannot reset it.
+namespace pimcp
+
+priv const MAX_LINE: u64 = 1048576
+priv const MAX_STDOUT: u64 = 4194304
+priv const POLL_NS: u64 = 25000000
+
+priv struct Session {
+    child: std.sys.IoChild
+    deadline: u64
+    input: std.bytes.Bytes
+    offset: u64 = 0
+    next_id: u64 = 1
+}
+
+priv fn connect(server: Server, cancelled: () -> bool) -> Session needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    if cancelled() { fail problem("MCP cancelled") }
+    let deadline = std.sys.Clock.now().saturating_add(server.command.timeout_ns)
+    let options = std.sys.SpawnOptions.piped()
+    // Unread stderr would otherwise accumulate in IoChild while waiting for stdout.
+    options.stderr = .Null
+    let child = std.sys.spawn_io(server.command, options) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail problem("executable or working directory not found")
+        std.sys.IoError { kind: .Denied, .. } => fail problem("permission denied starting server")
+        std.sys.IoError { .. } => fail problem("failed to start stdio server")
+    }
+    Session { child, deadline, input: std.bytes.Bytes.new() }
+}
+
+// Give the peer EOF, then close all pipes and reap unconditionally. abort also
+// cleans up any remaining members of the child process group after try_wait.
+priv fn finish(move session: Session) needs { std.sys.Clock, std.sys.Process } {
+    let Session { child, .. } = move session
+    child.close_stdin()
+    for _ in 0..10 {
+        if (child.try_wait() ?? .None).is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn remaining(deadline: u64, cancelled: () -> bool) -> u64 needs { std.sys.Clock } fails { Fault } {
+    if cancelled() { fail problem("MCP cancelled") }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail problem("MCP timed out") }
+    deadline - now
+}
+
+priv fn send(mut session: Session, data: [u8], cancelled: () -> bool) needs { std.sys.Clock } fails { Fault } {
+    if data.len() > MAX_LINE { fail problem("MCP request exceeds 1 MiB") }
+    let at: u64 = 0
+    while at < data.len() {
+        let _ = remaining(session.deadline, cancelled)?
+        let n = session.child.write_some(data[at..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { kind: .TimedOut, .. } => fail problem("MCP timed out")
+            std.sys.IoError { .. } => fail problem("cannot write to MCP server")
+        }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        at += n
+    }
+}
+
+// Scan only new bytes. Keep the unread tail across requests; UTF-8 may straddle
+// reads, and several messages (including notifications) may share a read.
+priv fn receive(mut session: Session, cancelled: () -> bool) -> std.json.Doc needs { std.sys.Clock } fails { Fault } {
+    let scan = session.offset
+    loop {
+        let budget = remaining(session.deadline, cancelled)?
+        let end = session.input.len()
+        let newline = std.bytes.find_byte(session.input, scan, end, '\n')
+        if newline - session.offset > MAX_LINE { fail problem("MCP line exceeds 1 MiB") }
+        if newline < end {
+            let begin = session.offset
+            session.offset = newline + 1
+            scan = session.offset
+            let line = session.input.view_range(begin, newline)
+            if std.bytes.trim_ascii(line).len() == 0 { continue }
+            return std.json.Doc.parse_bytes(line) catch {
+                std.json.Bad { .. } => fail problem("invalid MCP JSON-RPC line")
+            }
+        }
+        scan = end
+        let n = session.child.read_stdout_within(mut session.input, std.num.min(budget, POLL_NS)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { .. } => fail problem("cannot read MCP server stdout")
+        }
+        if n == 0 { fail problem("MCP server closed stdout before a complete response") }
+        if session.input.len() > MAX_STDOUT { fail problem("MCP server stdout exceeds 4 MiB") }
+    }
+}
+
+priv fn request(mut session: Session, method: str, params: str, cancelled: () -> bool) -> std.json.Doc needs { std.sys.Clock } fails { Fault } {
+    let id = session.next_id
+    session.next_id += 1
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${piwire.quote(method)},\"params\":$params}\n"
+    send(mut session, line, cancelled)?
+    loop {
+        let doc = receive(mut session, cancelled)?
+        let msg = doc.root()
+        if string_field(msg, "jsonrpc") != "2.0" { fail problem("invalid MCP JSON-RPC version") }
+        if msg.get("method") is .Some(incoming) {
+            if !incoming.is_str() { fail problem("invalid MCP method") }
+            let .Some(peer_id) = msg.get("id") else { continue }
+            if !peer_id.is_number() && !peer_id.is_str() { fail problem("invalid MCP request id") }
+            let response = if incoming.as_str() == .Some("ping") {
+                r#""result":{}"#
+            } else {
+                r#""error":{"code":-32601,"message":"Method not found"}"#
+            }
+            send(mut session, "{\"jsonrpc\":\"2.0\",\"id\":${peer_id.encode()},$response}\n", cancelled)?
+            continue
+        }
+        let .Some(reply_id) = msg.get("id") else { fail problem("missing MCP response id") }
+        if reply_id.as_u64() != .Some(id) && reply_id.as_str() != .Some("$id") { continue }
+        if msg.get("error") is .Some(err) {
+            let message = string_field(err, "message")
+            let shown = message[..message.floor_char_boundary(std.num.min<u64>(message.len(), 4096))]
+            fail problem("$method RPC error: $shown")
+        }
+        let .Some(result) = msg.get("result") else { fail problem("missing MCP $method result") }
+        if !result.is_object() { fail problem("invalid MCP $method result") }
+        return doc
+    }
+}
+
+priv fn initialize(mut session: Session, cancelled: () -> bool) needs { std.sys.Clock } fails { Fault } {
+    let params = r#"{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"pi","version":"1.12.0"}}"#
+    let doc = request(mut session, "initialize", params, cancelled)?
+    let .Some(result) = doc.root().get("result") else { fail problem("missing initialize result") }
+    let .Some(info) = result.get("serverInfo") else { fail problem("missing MCP serverInfo") }
+    let .Some(caps) = result.get("capabilities") else { fail problem("missing MCP capabilities") }
+    if !caps.is_object() || !info.is_object() { fail problem("invalid MCP initialize result") }
+    for key in ["name", "version"] {
+        let .Some(item) = info.get(key) else { fail problem("missing MCP serverInfo.$key") }
+        if !item.is_str() { fail problem("invalid MCP serverInfo.$key") }
+    }
+    if result.get("instructions") is .Some(v) && !v.is_str() { fail problem("invalid MCP instructions") }
+    let version = string_field(result, "protocolVersion")
+    if !(version is "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05") {
+        fail problem("unsupported MCP protocol version")
+    }
+    send(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n", cancelled)?
+}

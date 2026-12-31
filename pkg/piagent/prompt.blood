@@ -1,0 +1,56 @@
+// Structured system sections from coding-agent/src/core/system-prompt.ts.
+namespace piagent
+
+pub struct Prompt {
+    pub text: str
+    pub sections: str
+}
+
+priv fn snippet(name: str) -> str {
+    match name {
+        "read" => "Read file contents"
+        "bash" => "Execute bash commands"
+        "edit" => "Make precise edits to files (find/replace exact text)"
+        "write" => "Create or overwrite files"
+        "grep" => "Search file contents for patterns"
+        "ls" => "List directory contents"
+        "find" => "Find files by glob pattern"
+        _ => "Registered tool"
+    }
+}
+
+priv fn section(mut fields: Vec<str>, mut parts: Vec<str>, key: str, value: str) {
+    if value.is_empty() { return }
+    let text = if key == "preamble" { value.clone() } else { "<$key>\n$value\n</$key>" }
+    fields.push("${piwire.quote(key)}:${piwire.quote(text)}")
+    parts.push(move text)
+}
+
+pub fn system_prompt(opts: piwire.Options) -> Prompt {
+    let fields: Vec<str> = []
+    let parts: Vec<str> = []
+    if opts.system.is_empty() {
+        section(mut fields, mut parts, "preamble", "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.")
+        let tools = ""
+        for name in opts.tools { tools.push("- $name: ${snippet(name)}\n") }
+        if !tools.is_empty() {
+            tools.push("\nAdditional tools may be available.")
+            section(mut fields, mut parts, "tools", tools)
+        }
+        let rules = ""
+        if opts.tools.contains("bash") && !opts.tools.contains("grep") && !opts.tools.contains("find") && !opts.tools.contains("ls") {
+            rules.push("- Use bash for file operations like ls, rg, find\n")
+        }
+        if opts.tools.contains("read") { rules.push("- Use read to examine files instead of cat or sed.\n") }
+        if opts.tools.contains("edit") { rules.push("- Use edit for precise changes; oldText must match the original text.\n") }
+        if opts.tools.contains("write") { rules.push("- Use write only for new files or complete rewrites.\n") }
+        rules.push("- Be concise in your responses\n- Show file paths clearly when working with files")
+        section(mut fields, mut parts, "rules", rules)
+    } else {
+        section(mut fields, mut parts, "preamble", opts.system)
+    }
+    section(mut fields, mut parts, "context", opts.append_system)
+    section(mut fields, mut parts, "model", "You are powered by the model ${opts.model} (provider: ${opts.provider}).")
+    section(mut fields, mut parts, "cwd", opts.cwd)
+    Prompt { text: std.text.join(parts, "\n\n"), sections: "{${std.text.join(fields, ",")}}" }
+}

@@ -1,0 +1,134 @@
+// UAX #15, limited to the two forms used by Pi: NFD for path spelling and NFKC
+// for comparison. Canonical ordering is stable and only the current run of marks
+// is buffered. The tables exclude Hangul, whose decomposition is algorithmic.
+namespace pifiles
+
+priv const NO_STARTER: u32 = 0x110000
+
+@derive(Copy)
+priv struct Mark {
+    priv cp: u32
+    priv order: u8
+}
+
+priv struct Normalizer {
+    priv compose: bool
+    priv out: std.text.Builder
+    priv starter: u32 = NO_STARTER
+    priv marks: Vec<Mark> = []
+}
+
+priv fn record(data: [u8], begin: u64, end: u64, stride: u64, cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = (end - begin) / stride
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = begin + mid * stride
+        let key = std.bytes.load_u32_le(data, p)
+        if key == cp { return p }
+        if key < cp { lo = mid + 1 } else { hi = mid }
+    }
+    end
+}
+
+priv fn combining_class(data: [u8], cp: u32) -> u8 {
+    if cp < 0x300 { return 0 }
+    let i = record(data, CLASS_START, PAIRS_START, 5, cp)
+    if i == PAIRS_START { 0 } else { data[i + 4] }
+}
+
+priv fn composite(data: [u8], a: u32, b: u32) -> Option<u32> {
+    if a == NO_STARTER || b == NO_STARTER || b < 0x300 { return .None }
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xac00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+    }
+    if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b <= 0x11c2 {
+        return .Some(a + (b - 0x11a7))
+    }
+    let lo: u64 = 0
+    let hi = (POOL_START - PAIRS_START) / 12
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = PAIRS_START + mid * 12
+        let x = std.bytes.load_u32_le(data, at)
+        let y = std.bytes.load_u32_le(data, at + 4)
+        if x == a && y == b { return .Some(std.bytes.load_u32_le(data, at + 8)) }
+        if x < a || (x == a && y < b) { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn flush_run(mut n: Normalizer, data: [u8], next: u32) {
+    if n.marks.len() > 1 { n.marks.sort_by { a, b => a.order.cmp(b.order) } }
+    let kept: u64 = 0
+    let last: u8 = 0
+    for i in 0..n.marks.len() {
+        let mark = n.marks[i]
+        if n.compose && last < mark.order {
+            if composite(data, n.starter, mark.cp) is .Some(cp) {
+                n.starter = cp
+                continue
+            }
+        }
+        last = mark.order
+        n.marks[kept] = mark
+        kept += 1
+    }
+    n.marks.truncate(kept)
+    if n.compose && kept == 0 {
+        if composite(data, n.starter, next) is .Some(cp) {
+            n.starter = cp
+            return
+        }
+    }
+    if n.starter != NO_STARTER { let _ = n.out.push_scalar(n.starter) }
+    for mark in n.marks { let _ = n.out.push_scalar(mark.cp) }
+    n.marks.clear()
+    n.starter = next
+}
+
+priv fn feed_scalar(mut n: Normalizer, data: [u8], cp: u32) {
+    let order = combining_class(data, cp)
+    if order == 0 {
+        flush_run(mut n, data, cp)
+    } else {
+        n.marks.push(Mark { cp, order })
+    }
+}
+
+priv fn decompose(mut n: Normalizer, data: [u8], cp: u32) {
+    if cp >= 0xac00 && cp <= 0xd7a3 {
+        let index = cp - 0xac00
+        feed_scalar(mut n, data, 0x1100 + index / 588)
+        feed_scalar(mut n, data, 0x1161 + (index % 588) / 28)
+        if index % 28 != 0 { feed_scalar(mut n, data, 0x11a7 + index % 28) }
+        return
+    }
+    let pos = if cp < 0xa0 { CLASS_START } else { record(data, 0, CLASS_START, 8, cp) }
+    if pos < CLASS_START {
+        let at = POOL_START + std.bytes.load_u16_le(data, pos + 4).to_u64()
+        let len = data[pos + 6].to_u64()
+        if n.compose && data[pos + 7] != 0 {
+            at += len
+            len = data[pos + 7].to_u64()
+        }
+        if len > 0 {
+            let scalars = std.text.from_utf8_lossy(data[at..at + len])
+            for scalar in scalars.chars() { feed_scalar(mut n, data, scalar) }
+            return
+        }
+    }
+    feed_scalar(mut n, data, cp)
+}
+
+priv fn normalize_unicode(s: str, compatible: bool) -> str {
+    if s.is_ascii() { return s.clone() }
+    let packed = std.enc.base64_decode_vec(UCD, .Standard) ?? return s.clone()
+    let opts = std.compress.deflate.Options { max_out: TABLE_BYTES, size_hint: TABLE_BYTES }
+    let data = std.compress.deflate.inflate_zlib(packed, opts) ?? return s.clone()
+    if data.len() != TABLE_BYTES { return s.clone() }
+    let n = Normalizer { compose: compatible, out: std.text.Builder.with_capacity(s.len()) }
+    for scalar in s.chars() { decompose(mut n, data, scalar) }
+    flush_run(mut n, data, NO_STARTER)
+    std.text.Builder.finish(move n.out)
+}

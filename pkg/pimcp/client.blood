@@ -1,0 +1,88 @@
+// Explicit, local MCP stdio tools. Configuration is trusted executable input,
+// supplied by the host, never a filename or a value taken from model arguments.
+namespace pimcp
+
+pub struct Catalog {
+    pub schemas: Vec<str> = []
+    pub error: str = ""
+}
+
+priv fn list_server(server: Server, cancelled: () -> bool) -> Listing needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let session = connect(server, cancelled)?
+    defer finish(move session)
+    enumerate(mut session, server, cancelled)?
+}
+
+/// Accepts Pi mcpServers JSON (an empty string opts out). Only direct stdio
+/// tools are returned. Invalid entries are diagnosed without losing healthy ones.
+pub fn discover(config: str, cwd: str, cancelled: () -> bool) -> Catalog needs { std.sys.Clock, std.sys.Process } {
+    let settings = parse_config(config, cwd) catch {
+        Fault { message } => return Catalog { error: message }
+    }
+    let schemas: Vec<str> = []
+    let errors = settings.errors
+    let bytes: u64 = 0
+    for server in settings.servers {
+        if cancelled() {
+            errors.push("MCP cancelled")
+            break
+        }
+        let listing = list_server(server, cancelled) catch {
+            Fault { message } => {
+                errors.push("MCP ${server.name}: $message")
+                continue
+            }
+        }
+        for warning in listing.warnings { errors.push(warning.clone()) }
+        for tool in listing.tools {
+            if !tool.enabled { continue }
+            let schema = "{\"name\":${piwire.quote(tool.name)},\"description\":${piwire.quote(tool.description)},\"parameters\":${tool.parameters}}"
+            bytes += schema.len()
+            if bytes > MAX_STDOUT || schemas.len() >= 2048 {
+                errors.push("MCP catalog exceeds 4 MiB or 2048 tools")
+                return Catalog { schemas, error: std.text.join(errors, "\n") }
+            }
+            schemas.push(schema)
+        }
+    }
+    Catalog { schemas, error: std.text.join(errors, "\n") }
+}
+
+priv fn invoke(server: Server, target: str, args: str, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let session = connect(server, cancelled)?
+    defer finish(move session)
+    // Re-list on this very connection to resolve the exact original spelling,
+    // including hashes, and refuse withdrawn, hidden and unadvertised tools.
+    let listing = enumerate(mut session, server, cancelled)?
+    for tool in listing.tools {
+        if !tool.enabled || tool.name != target { continue }
+        let params = "{\"name\":${piwire.quote(tool.raw)},\"arguments\":$args}"
+        let doc = request(mut session, "tools/call", params, cancelled)?
+        let .Some(result) = doc.root().get("result") else { fail problem("missing tools/call result") }
+        return to_result(result)?
+    }
+    fail problem("unknown or unavailable MCP tool")
+}
+
+/// Execute one advertised tool once. Arguments are parsed and re-encoded to a
+/// single JSON line. Neither a transport failure nor a tool error is retried.
+pub fn run(config: str, call: piwire.Call, cwd: str, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Clock, std.sys.Process } {
+    if cancelled() { return piwire.tool_error("MCP cancelled") }
+    if call.args.len() > 262144 { return piwire.tool_error("MCP arguments exceed 256 KiB") }
+    let args = std.json.Doc.parse(call.args) catch {
+        std.json.Bad { .. } => return piwire.tool_error("invalid MCP arguments JSON")
+    }
+    if !args.root().is_object() { return piwire.tool_error("MCP arguments must be an object") }
+    let settings = parse_config(config, cwd) catch {
+        Fault { message } => return piwire.tool_error(message)
+    }
+    for server in settings.servers {
+        if call.name.starts_with(route(server)) {
+            return invoke(server, call.name, args.encode(), cancelled) catch {
+                Fault { message } => piwire.tool_error("MCP ${server.name}: $message")
+            }
+        }
+    }
+    if !settings.errors.is_empty() { return piwire.tool_error(std.text.join(settings.errors, "\n")) }
+    piwire.tool_error("unknown or disabled MCP server")
+}

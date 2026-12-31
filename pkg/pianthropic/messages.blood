@@ -1,0 +1,244 @@
+// Pi convertMessages / transformMessages. System instructions and active tool
+// schemas are supplied separately by the caller, never taken from the transcript.
+namespace pianthropic
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+// JavaScript replacement without /u works on UTF-16 code units.
+priv fn normalize_id(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.utf16.utf8_to_utf16(s) {
+        if out.len() == 64 { break }
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') {
+            out.push_byte(c.to_u8())
+        } else { out.push_byte('_') }
+    }
+    out.to_str() ?? ""
+}
+
+priv struct Pending {
+    original: str
+    id: str
+    answered: bool = false
+}
+
+// Keep at most one pending user message so the final block can carry the
+// conversation cache marker. Parallel tool results share a single user turn.
+priv struct Turn {
+    calls: Vec<Pending> = []
+    bare: str = ""
+    parts: Vec<str> = []
+    images: Vec<str> = []
+    sent: bool = false
+}
+
+priv fn image(block: std.json.DocNode) -> Option<str> {
+    let mime = field(block, "mimeType")
+    if mime != "image/png" && mime != "image/jpeg" && mime != "image/gif" && mime != "image/webp" { return .None }
+    let data = field(block, "data")
+    if data.is_empty() { return .None }
+    .Some("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${piwire.quote(mime)},\"data\":${piwire.quote(data)}}}")
+}
+
+priv fn result_block(id: str, encoded: str, failed: bool) -> str {
+    "{\"type\":\"tool_result\",\"tool_use_id\":${piwire.quote(id)},\"content\":$encoded,\"is_error\":$failed}"
+}
+
+priv fn tool_result(mut turn: Turn, msg: std.json.DocNode, content: std.json.DocNode) -> bool {
+    let source = field(msg, "toolCallId")
+    let id = ""
+    for call in mut turn.calls {
+        if call.original == source {
+            if call.answered { return false }
+            call.answered = true
+            id = call.id.clone()
+            break
+        }
+    }
+    if id.is_empty() { return false }
+    let failed = flag(msg, "isError")
+    let lines: Vec<str> = []
+    let blocks: Vec<str> = []
+    let has_image = false
+    let placeholder = "(image attached after the tool results)"
+    let previous_image = false
+    if content.as_str() is .Some(s) { lines.push(s) }
+    let it = content.elems()
+    while it.next(content) is .Some(part) {
+        match field(part, "type") {
+            "text" => {
+                let text = field(part, "text")
+                if !failed { blocks.push(piwire.text_block(text)) }
+                previous_image = text == placeholder
+                lines.push(text)
+            }
+            "image" => {
+                let .Some(encoded) = image(part) else { return false }
+                if failed {
+                    // Error results must be text only. Place their images *after*
+                    // every tool_result, with one caption per originating call.
+                    if !previous_image { lines.push(placeholder.clone()) }
+                    previous_image = true
+                    if !has_image {
+                        let name = field(msg, "toolName")
+                        turn.images.push(piwire.text_block("Images from the error result of tool call $id ($name):"))
+                    }
+                    turn.images.push(encoded)
+                } else { blocks.push(encoded) }
+                has_image = true
+            }
+            _ => return false
+        }
+    }
+    let encoded = if has_image && !failed {
+        if lines.is_empty() {
+            blocks.insert(0, piwire.text_block("(see attached image)")) catch { NotFound { .. } => return false }
+        }
+        piwire.array(blocks)
+    } else { piwire.quote(std.text.join(lines, "\n")) }
+    turn.parts.push(result_block(id, encoded, failed))
+    true
+}
+
+priv fn close_turn(mut w: std.json.Writer, mut turn: Turn, cache: bool) -> bool {
+    for call in turn.calls {
+        if !call.answered { turn.parts.push(result_block(call.id, piwire.quote("No result provided"), true)) }
+    }
+    turn.calls.clear()
+    for item in mut turn.images { turn.parts.push(std.mem.take(mut item)) }
+    turn.images.clear()
+    if turn.parts.is_empty() && turn.bare.is_empty() { return true }
+    w.begin_object()
+    w.field_str("role", "user")
+    if !cache && !turn.bare.is_empty() {
+        w.field_str("content", turn.bare)
+    } else {
+        if !turn.bare.is_empty() { turn.parts.push(piwire.text_block(turn.bare)) }
+        w.key("content")
+        w.begin_array()
+        for i in 0..turn.parts.len() {
+            let block = turn.parts[i]
+            if cache && i + 1 == turn.parts.len() {
+                // Only complete adapter-generated objects are stored in parts.
+                if !block.ends_with("}") { return false }
+                let marked = "${block[..block.len() - 1]},\"cache_control\":{\"type\":\"ephemeral\"}}"
+                w.raw(marked) catch { std.json.Bad { .. } => return false }
+            } else { w.raw(block) catch { std.json.Bad { .. } => return false } }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    turn.bare = ""
+    turn.parts.clear()
+    turn.sent = true
+    true
+}
+
+priv fn collect_user(mut turn: Turn, content: std.json.DocNode) -> bool {
+    if content.as_str() is .Some(s) {
+        if !s.trim().is_empty() { turn.bare = s }
+        return true
+    }
+    let it = content.elems()
+    while it.next(content) is .Some(part) {
+        match field(part, "type") {
+            "text" => {
+                let text = field(part, "text")
+                if !text.trim().is_empty() { turn.parts.push(piwire.text_block(text)) }
+            }
+            "image" => {
+                let .Some(encoded) = image(part) else { return false }
+                turn.parts.push(encoded)
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn replay_thinking(block: std.json.DocNode) -> str {
+    let sig = field(block, "thinkingSignature")
+    if flag(block, "redacted") {
+        if sig.is_empty() { return "" }
+        return "{\"type\":\"redacted_thinking\",\"data\":${piwire.quote(sig)}}"
+    }
+    let text = field(block, "thinking")
+    if !sig.trim().is_empty() {
+        return "{\"type\":\"thinking\",\"thinking\":${piwire.quote(text)},\"signature\":${piwire.quote(sig)}}"
+    }
+    if text.trim().is_empty() { "" } else { piwire.text_block(text) }
+}
+
+priv fn write_assistant(mut w: std.json.Writer, mut turn: Turn, req: piwire.Request, msg: std.json.DocNode, content: std.json.DocNode) -> bool {
+    let same = field(msg, "provider") == req.provider && field(msg, "api") == req.api && field(msg, "model") == req.model
+    let blocks: Vec<str> = []
+    if content.as_str() is .Some(s) && !s.trim().is_empty() { blocks.push(piwire.text_block(s)) }
+    let it = content.elems()
+    while it.next(content) is .Some(part) {
+        match field(part, "type") {
+            "text" => {
+                let text = field(part, "text")
+                if !text.trim().is_empty() { blocks.push(piwire.text_block(text)) }
+            }
+            "thinking" if same => {
+                let block = replay_thinking(part)
+                if !block.is_empty() { blocks.push(block) }
+            }
+            "toolCall" => {
+                let name = field(part, "name")
+                let original = field(part, "id")
+                let id = if same { original.clone() } else { normalize_id(original) }
+                let .Some(args) = part.get("arguments") else { return false }
+                if !identifier(id) || !identifier(name) || !args.is_object() { return false }
+                for call in turn.calls { if call.id == id { return false } }
+                blocks.push("{\"type\":\"tool_use\",\"id\":${piwire.quote(id)},\"name\":${piwire.quote(name)},\"input\":${args.encode()}}")
+                turn.calls.push(Pending { original, id })
+            }
+            _ => ()
+        }
+    }
+    if blocks.is_empty() { return true }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_raw("content", piwire.array(blocks)) catch { std.json.Bad { .. } => return false }
+    w.end_object()
+    turn.sent = true
+    true
+}
+
+priv fn write_messages(mut w: std.json.Writer, req: piwire.Request) -> bool {
+    let turn = Turn {}
+    w.key("messages")
+    w.begin_array()
+    for raw in req.messages {
+        let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => return false }
+        let msg = doc.root()
+        let role = field(msg, "role")
+        if role.is_empty() { return false }
+        if role != "user" && role != "assistant" && role != "toolResult" { continue }
+        if role == "assistant" {
+            let stop = field(msg, "stopReason")
+            if stop == "aborted" || stop == "error" { continue }
+        }
+        let .Some(content) = msg.get("content") else { return false }
+        if !content.is_array() && !content.is_str() && !content.is_null() { return false }
+        if role == "toolResult" {
+            if !tool_result(mut turn, msg, content) { return false }
+        } else {
+            if !close_turn(mut w, mut turn, false) { return false }
+            if role == "user" {
+                if !collect_user(mut turn, content) { return false }
+            } else if !write_assistant(mut w, mut turn, req, msg, content) { return false }
+        }
+    }
+    if !close_turn(mut w, mut turn, true) { return false }
+    w.end_array()
+    turn.sent
+}

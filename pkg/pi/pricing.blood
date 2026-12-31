@@ -1,0 +1,52 @@
+// packages/ai/src/models.ts:calculateCost. Price only the recorded chat-token
+// usage for a known origin; reported provider totals always remain authoritative.
+namespace pi
+
+priv fn price_rate(row: str, key: str) -> f64 {
+    let rate = std.num.parse_f64(piwire.raw(row, key)) ?? 0.0
+    if rate.is_finite() && rate >= 0.0 { rate } else { 0.0 }
+}
+
+priv fn price_usage(usage: str, rates: str) -> str {
+    if rates.is_empty() || piwire.flag(piwire.raw(usage, "cost"), "totalFromProvider") { return usage.clone() }
+    let input = count(usage, "input")
+    let output = count(usage, "output")
+    let read = count(usage, "cacheRead")
+    let write = count(usage, "cacheWrite")
+    let hour = std.num.min(write, count(usage, "cacheWrite1h"))
+    let tokens = input + read + write
+    let chosen = rates.clone()
+    let lower: u64 = 0
+    for tier in piwire.vector(piwire.raw(rates, "tiers")) {
+        let threshold = count(tier, "inputTokensAbove")
+        if tokens > threshold && threshold >= lower {
+            lower = threshold + 1
+            chosen = tier.clone()
+        }
+    }
+    let base = price_rate(chosen, "input")
+    let a = base / 1e6 * input.to_f64()
+    let b = price_rate(chosen, "output") * output.to_f64() / 1e6
+    let c = price_rate(chosen, "cacheRead") / 1e6 * read.to_f64()
+    let d = (price_rate(chosen, "cacheWrite") * (write - hour).to_f64() + base * 2.0 * hour.to_f64()) / 1e6
+    let total = a + b + c + d
+    if !total.is_finite() { return usage.clone() }
+    let bill = "{\"input\":${std.json.encode(a)},\"output\":${std.json.encode(b)},\"cacheRead\":${std.json.encode(c)},\"cacheWrite\":${std.json.encode(d)},\"total\":${std.json.encode(total)},\"totalFromProvider\":false}"
+    let doc = std.json.Value.parse(usage) ?? .Null
+    let fields: Vec<str> = []
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "cost" { fields.push("${piwire.quote(keys.get(i))}:${values.get(i).encode()}") }
+        }
+    } else { return usage.clone() }
+    fields.push("\"cost\":$bill")
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn priced(app: App, answer: piwire.Answer) -> piwire.Answer {
+    let result = answer.clone()
+    if result.usage != piwire.EMPTY_USAGE {
+        result.usage = price_usage(answer.usage, piwire.raw(model_info(app.opts), "cost"))
+    }
+    result
+}

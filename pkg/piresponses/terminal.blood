@@ -1,0 +1,178 @@
+namespace piresponses
+
+priv fn usage(raw: std.json.DocNode) -> str {
+    let prompt = number(raw, "input_tokens") ?? 0
+    let output = number(raw, "output_tokens") ?? 0
+    let read: u64 = 0
+    let write: u64 = 0
+    let reasoning: u64 = 0
+    if raw.get("input_tokens_details") is .Some(details) {
+        read = number(details, "cached_tokens") ?? 0
+        write = number(details, "cache_write_tokens") ?? 0
+    }
+    if raw.get("output_tokens_details") is .Some(details) { reasoning = number(details, "reasoning_tokens") ?? 0 }
+    // Cache reads/writes are already in input_tokens, reasoning in output_tokens.
+    let input = prompt.saturating_sub(read).saturating_sub(write)
+    let total = number(raw, "total_tokens") ?? prompt.saturating_add(output)
+    "{\"input\":$input,\"output\":$output,\"cacheRead\":$read,\"cacheWrite\":$write,\"reasoning\":$reasoning,\"totalTokens\":$total,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+}
+
+// Some gateways supply encrypted_content only in response.completed.output.
+// Preserve the earlier item's summary and metadata when filling it in.
+priv fn backfill(mut b: Block, item: std.json.DocNode) -> bool {
+    let encrypted = field(item, "encrypted_content")
+    if encrypted.is_empty() || b.signature.is_empty() { return true }
+    let .Some(doc) = object_doc(b.signature) else { return false }
+    let prior = doc.root()
+    if !field(prior, "encrypted_content").is_empty() { return true }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let entries = prior.fields()
+    while entries.next(prior) is .Some(entry) {
+        if !entry.key_eq("encrypted_content") {
+            w.field_raw(entry.key_str(), entry.value.encode()) catch { std.json.Bad { .. } => return false }
+        }
+    }
+    w.field_str("encrypted_content", encrypted)
+    w.end_object()
+    b.signature = w.finish()
+    true
+}
+
+// A terminal snapshot is useful for text-only streams and encrypted signatures,
+// but is never a substitute for output_item.done on an executable function.
+priv fn reconcile(mut s: Stream, output: std.json.DocNode, emit: str -> ()) -> bool {
+    if !output.is_array() { return false }
+    let index: u64 = 0
+    let calls: u64 = 0
+    let items = output.elems()
+    while items.next(output) is .Some(item) {
+        let i = slot(s.blocks, index)
+        let kind = field(item, "type")
+        if item.get("status").is_some() && field(item, "status") != "completed" { return false }
+        if kind == "function_call" {
+            if i == s.blocks.len() || !s.blocks[i].ended || s.blocks[i].kind != .Tool { return false }
+            if !matches_call(mut s.blocks[i], item) || field(item, "arguments") != s.blocks[i].value { return false }
+            calls += 1
+        } else if i == s.blocks.len() || !s.blocks[i].ended {
+            if !output_item(mut s, index, item, true, emit) { return false }
+        } else {
+            if field(item, "id") != s.blocks[i].id { return false }
+            if kind == "reasoning" && s.blocks[i].kind == .Thinking {
+                if !backfill(mut s.blocks[i], item) { return false }
+            } else if kind != "message" || s.blocks[i].kind != .Text { return false }
+        }
+        index += 1
+    }
+    let expected: u64 = 0
+    for b in s.blocks { if b.kind == .Tool { expected += 1 } }
+    calls == expected
+}
+
+priv fn terminal(mut s: Stream, ty: str, r: std.json.DocNode, emit: str -> ()) -> bool {
+    if !observe_response(mut s, r) { return false }
+    if r.get("usage") is .Some(raw) {
+        if raw.is_object() { s.usage = usage(raw) } else if !raw.is_null() { return false }
+    }
+    let status = field(r, "status")
+    if ty == "response.incomplete" || status == "incomplete" {
+        if status != "incomplete" && r.get("status").is_some() { return false }
+        let .Some(details) = r.get("incomplete_details") else { return false }
+        match field(details, "reason") {
+            "max_output_tokens" => s.stop = "length"
+            "content_filter" => s.error = "Response incomplete: content_filter"
+            _ => s.error = "Provider response incomplete"
+        }
+        return s.error.is_empty()
+    }
+    if status != "completed" && r.get("status").is_some() { return false }
+    if present(r, "incomplete_details") { return false }
+    if r.get("output") is .Some(output) && !reconcile(mut s, output, emit) { return false }
+    let has_tools = false
+    let unfinished = false
+    for b in s.blocks {
+        if b.incomplete { return false }
+        if b.kind == .Tool { has_tools = true }
+        if !b.ended { unfinished = true }
+    }
+    if has_tools && (unfinished || status != "completed") { return false }
+    s.stop = "stop"
+    true
+}
+
+priv fn checked_call(b: Block) -> Option<piwire.Call> {
+    if !b.ended || !b.sealed || b.incomplete { return .None }
+    let doc = object_doc(b.value)?
+    .Some(piwire.Call { id: call_identity(b), name: b.name.clone(), args: doc.root().encode() })
+}
+
+priv fn tool_block(call: piwire.Call, scope: str) -> str {
+    let encoded = piwire.call_json(call)
+    if scope.is_empty() { return encoded }
+    "${encoded[..encoded.len() - 1]},\"namespace\":${piwire.quote(scope)}}"
+}
+
+priv fn content_block(b: Block) -> str {
+    let name = tag(b.kind)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", name)
+    w.field_str(name, b.value)
+    if !b.signature.is_empty() { w.field_str("${name}Signature", b.signature) }
+    w.end_object()
+    w.finish()
+}
+
+// An item can finish long before a later sibling (or the request itself)
+// fails. Validate the full batch before releasing even one toolcall_end.
+priv fn finish(s: Stream, aborted: bool, io_error: str, emit: str -> ()) -> piwire.Answer {
+    finish_checked(s, aborted, io_error, { => false }, emit)
+}
+
+priv fn finish_checked(s: Stream, aborted: bool, io_error: str, cancelled: () -> bool, emit: str -> ()) -> piwire.Answer {
+    let out = piwire.Answer { stop: s.stop.clone(), usage: s.usage.clone() }
+    if aborted {
+        out.stop = "aborted"
+        out.error = "Operation aborted"
+    } else if !s.error.is_empty() {
+        out.error = s.error.clone()
+    } else if !io_error.is_empty() {
+        out.error = io_error.clone()
+    } else if s.stop.is_empty() {
+        out.error = "Responses stream ended before a terminal response event"
+    } else if s.stop == "stop" {
+        for b in s.blocks {
+            if b.kind != .Tool { continue }
+            let .Some(call) = checked_call(b) else {
+                out.error = "Invalid or unfinished Responses tool call"
+                break
+            }
+            out.calls.push(call)
+        }
+        if !out.calls.is_empty() { out.stop = "toolUse" }
+    }
+    if !out.error.is_empty() {
+        if out.stop != "aborted" { out.stop = "error" }
+        out.calls.clear()
+    }
+    let content: Vec<str> = []
+    let n: u64 = 0
+    for i in 0..s.blocks.len() {
+        if cancelled() { return piwire.aborted() }
+        let b = s.blocks[i]
+        if b.kind == .Tool {
+            if n >= out.calls.len() { continue }
+            let encoded = tool_block(out.calls[n], b.scope)
+            emit("{\"type\":\"toolcall_end\",\"contentIndex\":$i,\"toolCall\":$encoded}")
+            content.push(encoded)
+            n += 1
+        } else {
+            if b.kind == .Text { out.text.push(b.value) } else { out.thinking.push(b.value) }
+            content.push(content_block(b))
+            if !b.ended && out.error.is_empty() { end_text(b, i, emit) }
+        }
+    }
+    if cancelled() { return piwire.aborted() }
+    out.content = piwire.array(content)
+    out
+}

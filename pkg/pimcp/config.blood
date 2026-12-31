@@ -1,0 +1,179 @@
+// Deliberately narrower than Pi's config.ts: only explicit, trusted local argv.
+// Nothing here reads a config file, expands a variable, runs a shell or inherits env.
+namespace pimcp
+
+priv struct Fault { message: str }
+
+priv fn problem(message: str) -> Fault { Fault { message: message.clone() } }
+
+priv fn string_field(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+
+priv struct Rule {
+    pattern: str
+    direct: bool
+}
+
+priv struct Server {
+    name: str
+    prefix: str
+    command: std.sys.Command
+    direct: bool
+    rules: Vec<Rule>
+}
+
+priv struct Settings {
+    servers: Vec<Server> = []
+    errors: Vec<str> = []
+}
+
+priv fn is_direct(value: std.json.DocNode) -> bool fails { Fault } {
+    match value.as_str() ?? "" {
+        "direct" => true
+        "hidden" | "codemode" | "codemode-deferred" | "deferred" => false
+        _ => fail problem("invalid exposure")
+    }
+}
+
+// Pi's toolExposure uses exact matches first, then the first matching '*' pattern.
+priv fn wildcard(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() < 2 { return pattern == name }
+    if !name.starts_with(parts[0]) { return false }
+    let start = parts[0].len()
+    let last = parts.len() - 1
+    for i in 1..last {
+        if parts[i].is_empty() { continue }
+        let at = name.find_from(parts[i], start) ?? name.len()
+        if at == name.len() { return false }
+        start = at + parts[i].len()
+    }
+    start + parts[last].len() <= name.len() && name.ends_with(parts[last])
+}
+
+priv fn visible(server: Server, name: str) -> bool {
+    for rule in server.rules {
+        if rule.pattern == name { return rule.direct }
+    }
+    for rule in server.rules {
+        if rule.pattern.contains("*") && wildcard(rule.pattern, name) { return rule.direct }
+    }
+    server.direct
+}
+
+priv fn valid_server_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn executable(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096 || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c >= 128 { continue }
+        if !(c is '/' | '\\' | ':' | '.' | '_' | '-' | '+' | '@') { return false }
+    }
+    true
+}
+
+priv fn parse_server(name: str, entry: std.json.DocNode, cwd: str) -> Option<Server> fails { Fault } {
+    if !entry.is_object() { fail problem("expected a server object") }
+    if entry.get("enabled") is .Some(value) {
+        if !value.is_bool() { fail problem("enabled must be a boolean") }
+        if value.as_bool() == .Some(false) { return .None }
+    }
+    let direct = if entry.get("exposure") is .Some(v) { is_direct(v)? } else { true }
+    let rules: Vec<Rule> = []
+    let any_direct = direct
+    if entry.get("toolExposure") is .Some(overrides) {
+        if !overrides.is_object() || overrides.len() > 128 { fail problem("invalid toolExposure") }
+        let it = overrides.fields()
+        while it.next(overrides) is .Some(item) {
+            let pattern = item.key_str()
+            if pattern.len() > 256 { fail problem("toolExposure pattern too long") }
+            let expose = is_direct(item.value)?
+            any_direct = any_direct || expose
+            rules.push(Rule { pattern, direct: expose })
+        }
+    }
+    if !any_direct { return .None }
+    if entry.get("type") is .Some(t) && t.as_str() != .Some("stdio") {
+        fail problem("only stdio servers are supported")
+    }
+    if entry.get("protocol") is .Some(p) && p.as_str() != .Some("auto") {
+        fail problem("only initialize-based MCP is supported")
+    }
+    for key in ["url", "headers", "oauth", "auth", "env", "shell"] {
+        if entry.get(key).is_some() { fail problem("$key is not supported for local argv servers") }
+    }
+    let program = string_field(entry, "command")
+    if !executable(program) { fail problem("command must be one plain executable; use args for arguments") }
+    let command = std.sys.command(program)
+    command.env = .Some([])
+    if entry.get("args") is .Some(args) {
+        if !args.is_array() || args.len() > 256 { fail problem("expected an args array of at most 256 strings") }
+        let it = args.elems()
+        while it.next(args) is .Some(arg) {
+            let .Some(s) = arg.as_str() else { fail problem("args must contain strings") }
+            if s.contains("\0") { fail problem("NUL in argument") }
+            command.args.push(s)
+        }
+    }
+    let dir = if entry.get("cwd") is .Some(d) {
+        let .Some(s) = d.as_str() else { fail problem("cwd must be a string") }
+        std.path.join_in(std.path.host_flavor(), cwd, s)
+    } else { cwd.clone() }
+    if dir.contains("\0") { fail problem("NUL in cwd") }
+    command.cwd = dir
+    let seconds: f64 = if entry.get("timeout") is .Some(t) { t.as_f64() ?? 0.0 } else { 60.0 }
+    if seconds < 0.001 || seconds > 300.0 { fail problem("timeout must be 0.001 to 300 seconds") }
+    command.timeout_ns = (seconds * 1000000000.0).to_u64()
+    let prefix = "mcp__${name.replace("-", "_")}__"
+    .Some(Server { name: name.clone(), prefix, command, direct, rules })
+}
+
+// Long provider names have only the first 55 characters before their hash suffix.
+priv fn route(server: Server) -> str {
+    server.prefix[..std.num.min<u64>(55, server.prefix.len())]
+}
+
+priv fn parse_config(config: str, cwd: str) -> Settings fails { Fault } {
+    let settings = Settings {}
+    if config.len() > 262144 { fail problem("MCP configuration exceeds 256 KiB") }
+    if config.trim().is_empty() { return settings }
+    let doc = std.json.Doc.parse(config) catch { std.json.Bad { .. } => fail problem("invalid MCP configuration JSON") }
+    let root = doc.root()
+    if root.is_object() && root.len() == 0 { return settings }
+    let .Some(servers) = root.get("mcpServers") else { fail problem("expected an mcpServers object") }
+    if !servers.is_object() || servers.len() > 32 { fail problem("expected an mcpServers object with at most 32 entries") }
+    let fields = servers.fields()
+    while fields.next(servers) is .Some(item) {
+        let name = item.key_str()
+        if !valid_server_name(name) {
+            settings.errors.push("invalid MCP server name (use 1-128 letters, digits, _ or -)")
+            continue
+        }
+        let entry = parse_server(name, item.value, cwd) catch {
+            Fault { message } => {
+                settings.errors.push("MCP $name: $message")
+                .None
+            }
+        }
+        let .Some(server) = entry else { continue }
+        let prefix = route(server)
+        let conflict = false
+        for previous in settings.servers {
+            let other = route(previous)
+            if other.starts_with(prefix) || prefix.starts_with(other) { conflict = true }
+        }
+        if conflict { settings.errors.push("MCP $name: ambiguous server namespace") }
+        else { settings.servers.push(server) }
+    }
+    settings
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "pistore"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random]
+    test_caps: [.Fs, .Clock, .Process, .Env, .Stdio, .Random, .Scheduler]
+    deps: [Dep { name: "piwire", caps: [] }]
+}

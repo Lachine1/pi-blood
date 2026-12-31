@@ -1,0 +1,39 @@
+namespace pianthropic
+
+@derive(Copy)
+priv struct Usage {
+    input: u64 = 0
+    output: u64 = 0
+    read: u64 = 0
+    write: u64 = 0
+    write_hour: u64 = 0
+    reasoning: u64 = 0
+}
+
+priv fn unsigned(obj: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(n) = obj.get(key) else { return .None }
+    n.as_u64()
+}
+
+// message_delta counters are cumulative, not increments. A null or absent
+// field does not erase the value observed in message_start.
+priv fn update_usage(mut usage: Usage, obj: std.json.DocNode) {
+    let .Some(u) = obj.get("usage") else { return }
+    usage.input = unsigned(u, "input_tokens") ?? usage.input
+    usage.output = unsigned(u, "output_tokens") ?? usage.output
+    usage.read = unsigned(u, "cache_read_input_tokens") ?? usage.read
+    usage.write = unsigned(u, "cache_creation_input_tokens") ?? usage.write
+    if u.get("cache_creation") is .Some(cache) {
+        usage.write_hour = unsigned(cache, "ephemeral_1h_input_tokens") ?? usage.write_hour
+    }
+    if u.get("output_tokens_details") is .Some(details) {
+        usage.reasoning = unsigned(details, "thinking_tokens") ?? usage.reasoning
+    }
+}
+
+priv fn usage_json(u: Usage) -> str {
+    // Thinking and 1h writes are subsets. Request doesn't include price data,
+    // so report zero cost rather than guessing rates or double-counting tokens.
+    let total = u.input.saturating_add(u.output).saturating_add(u.read).saturating_add(u.write)
+    "{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.read},\"cacheWrite\":${u.write},\"cacheWrite1h\":${u.write_hour},\"reasoning\":${u.reasoning},\"totalTokens\":$total,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+}

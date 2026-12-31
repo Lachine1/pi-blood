@@ -1,0 +1,223 @@
+// Stream state is indexed by first appearance, not by an untrusted server
+// index. Text deltas are live; toolcall_end waits for the *whole* message.
+namespace pianthropic
+
+@derive(Copy, Eq)
+priv enum Kind { Text, Thinking, Redacted, Tool }
+
+priv struct Block {
+    index: u64
+    kind: Kind
+    value: str = ""
+    signature: str = ""
+    id: str = ""
+    name: str = ""
+    streamed: bool = false
+    closed: bool = false
+}
+
+priv struct Stream {
+    started: bool = false
+    done: bool = false
+    aborted: bool = false
+    received: u64 = 0
+    blocks: Vec<Block> = []
+    usage: Usage = Usage {}
+    stop: str = ""
+    error: str = ""
+}
+
+priv fn tag(kind: Kind) -> str {
+    match kind {
+        .Text => "text"
+        .Thinking | .Redacted => "thinking"
+        .Tool => "toolcall"
+    }
+}
+
+priv fn push_delta(kind: Kind, i: u64, delta: str, emit: str -> ()) {
+    emit("{\"type\":\"${tag(kind)}_delta\",\"contentIndex\":$i,\"delta\":${piwire.quote(delta)}}")
+}
+
+priv fn start_block(mut stream: Stream, index: u64, block: std.json.DocNode, emit: str -> ()) -> bool {
+    let i = stream.blocks.len()
+    if i >= 256 { return false }
+    let kind: Kind = match field(block, "type") {
+        "text" => .Text
+        "thinking" => .Thinking
+        "redacted_thinking" => .Redacted
+        "tool_use" => .Tool
+        _ => return false
+    }
+    let b = Block { index, kind }
+    match kind {
+        .Text => b.value = field(block, "text")
+        .Thinking => {
+            b.value = field(block, "thinking")
+            b.signature = field(block, "signature")
+        }
+        .Redacted => {
+            b.signature = field(block, "data")
+            if b.signature.is_empty() { return false }
+            b.value = "[Reasoning redacted]"
+        }
+        .Tool => {
+            b.name = field(block, "name")
+            b.id = field(block, "id")
+            if !identifier(b.name) || !identifier(b.id) { return false }
+            for other in stream.blocks { if other.kind == .Tool && other.id == b.id { return false } }
+            if block.get("input") is .Some(input) {
+                if !input.is_object() { return false }
+                b.value = input.encode()
+            }
+        }
+    }
+    if kind == .Tool {
+        emit("{\"type\":\"toolcall_start\",\"contentIndex\":$i,\"id\":${piwire.quote(b.id)},\"toolName\":${piwire.quote(b.name)}}")
+    } else {
+        emit("{\"type\":\"${tag(kind)}_start\",\"contentIndex\":$i}")
+        // Pi's native callback has no cumulative partial. Forward initial
+        // text too, so a nonempty block_start is visible during streaming.
+        if !b.value.is_empty() { push_delta(kind, i, b.value, emit) }
+    }
+    stream.blocks.push(b)
+    true
+}
+
+priv fn apply_delta(mut b: Block, i: u64, delta: std.json.DocNode, emit: str -> ()) -> bool {
+    let key = match field(delta, "type") {
+        "text_delta" if b.kind == .Text => "text"
+        "thinking_delta" if b.kind == .Thinking => "thinking"
+        "signature_delta" if b.kind == .Thinking => "signature"
+        "input_json_delta" if b.kind == .Tool => "partial_json"
+        "citations_delta" if b.kind == .Text => return true
+        _ => return false
+    }
+    let .Some(part) = delta.get(key) else { return false }
+    let .Some(value) = part.as_str() else { return false }
+    if key == "signature" {
+        b.signature.push(value)
+        return true
+    }
+    if b.kind == .Tool && !b.streamed {
+        // input:{} starts a stream, but explicit nonempty input and deltas
+        // together would give two conflicting sources of arguments.
+        if !b.value.is_empty() && b.value != "{}" { return false }
+        b.value = ""
+        b.streamed = true
+    }
+    b.value.push(value)
+    push_delta(b.kind, i, value, emit)
+    true
+}
+
+priv fn read_block(mut s: Stream, kind: str, obj: std.json.DocNode, emit: str -> ()) -> bool {
+    if !s.stop.is_empty() { return false }
+    let .Some(index) = unsigned(obj, "index") else { return false }
+    let i: u64 = 0
+    while i < s.blocks.len() && s.blocks[i].index != index { i += 1 }
+    if kind == "content_block_start" {
+        if i != s.blocks.len() { return false }
+        let .Some(block) = obj.get("content_block") else { return false }
+        return start_block(mut s, index, block, emit)
+    }
+    if i == s.blocks.len() || s.blocks[i].closed { return false }
+    if kind == "content_block_delta" {
+        let .Some(delta) = obj.get("delta") else { return false }
+        return apply_delta(mut s.blocks[i], i, delta, emit)
+    }
+    s.blocks[i].closed = true
+    let b = s.blocks[i]
+    if b.kind != .Tool {
+        emit("{\"type\":\"${tag(b.kind)}_end\",\"contentIndex\":$i,\"content\":${piwire.quote(b.value)}}")
+    }
+    true
+}
+
+priv fn stop_reason(mut s: Stream, delta: std.json.DocNode) {
+    let .Some(v) = delta.get("stop_reason") else { return }
+    if v.is_null() { return }
+    if !s.stop.is_empty() {
+        s.error = "Duplicate Anthropic stop reason"
+        return
+    }
+    // Never reflect error bodies or refusal details: a proxy can echo headers.
+    match v.as_str() ?? "" {
+        "end_turn" | "pause_turn" | "stop_sequence" => s.stop = "stop"
+        "max_tokens" | "model_context_window_exceeded" => s.stop = "length"
+        "tool_use" => s.stop = "toolUse"
+        "refusal" => s.error = "The model refused to complete the request"
+        "sensitive" => s.error = "Provider stopped with: sensitive"
+        "schema_enforcement_failed" => s.error = "Anthropic schema enforcement failed"
+        _ => s.error = "Unknown Anthropic stop reason"
+    }
+}
+
+// A pure text completion may close a keep-alive as soon as it has all its
+// content. Before authorizing any tool, drain through HTTP EOF: a subsequent
+// error frame invalidates the *entire* batch, even after message_stop.
+priv fn needs_tail(s: Stream) -> bool {
+    !s.done || s.stop == "toolUse" || s.blocks.any({ b => b.kind == .Tool })
+}
+
+priv fn read_event(mut s: Stream, event: str, data: str, emit: str -> ()) -> bool {
+    match event {
+        "error" => {
+            s.error = "Anthropic returned an error event"
+            return false
+        }
+        "" | "message_start" | "message_delta" | "message_stop" | "content_block_start" | "content_block_delta" | "content_block_stop" => ()
+        _ => return true
+    }
+    let doc = std.json.Doc.parse_with(data, std.json.ParseOptions { max_depth: 72, surrogates: .Reject }) catch { std.json.Bad { .. } => {
+        s.error = "Invalid JSON in Anthropic stream"
+        return false
+    } }
+    let obj = doc.root()
+    let kind = field(obj, "type")
+    if kind == "error" || (obj.get("error") is .Some(e) && !e.is_null()) {
+        s.error = "Anthropic returned a stream error"
+    } else if kind.is_empty() || (!event.is_empty() && kind != event) {
+        s.error = "Invalid Anthropic event type"
+    } else if kind == "ping" {
+        return true
+    } else if s.done {
+        s.error = "Unexpected Anthropic event after message_stop"
+    } else if kind == "message_start" {
+        if s.started || !unique_keys(obj) {
+            s.error = "Invalid Anthropic message_start"
+        } else if obj.get("message") is .Some(msg) && msg.is_object() {
+            s.started = true
+            update_usage(mut s.usage, msg)
+        } else { s.error = "Missing Anthropic message" }
+    } else if !s.started || !unique_keys(obj) {
+        s.error = "Invalid Anthropic event sequence"
+    } else if kind == "message_stop" {
+        s.done = true
+    } else if kind == "message_delta" {
+        update_usage(mut s.usage, obj)
+        if obj.get("delta") is .Some(delta) && delta.is_object() {
+            stop_reason(mut s, delta)
+        } else { s.error = "Missing Anthropic message delta" }
+    } else if kind == "content_block_start" || kind == "content_block_delta" || kind == "content_block_stop" {
+        if !read_block(mut s, kind, obj, emit) { s.error = "Invalid Anthropic content block" }
+    }
+    s.error.is_empty() && needs_tail(s)
+}
+
+priv fn feed(mut s: Stream, mut decoder: piai.Sse, bytes: [u8], eof: bool, cancelled: () -> bool, emit: str -> ()) -> bool {
+    if s.aborted || !s.error.is_empty() || !needs_tail(s) { return false }
+    s.received = s.received.saturating_add(bytes.len())
+    if s.received > 67_108_864 {
+        s.error = "Anthropic stream exceeded the size limit"
+        return false
+    }
+    let more = piai.decode_sse(mut decoder, bytes, eof) { event, data =>
+        if cancelled() {
+            s.aborted = true
+            false
+        } else { read_event(mut s, event, data, emit) }
+    }
+    if !decoder.error.is_empty() { s.error = decoder.error.clone() }
+    more
+}

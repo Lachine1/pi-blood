@@ -1,0 +1,303 @@
+namespace pistore
+
+priv const HEADER: str = r#"{"type":"session","version":3,"id":"p1","timestamp":"2026-12-31T17:40:54.331Z","cwd":"/work","meta":{"future":true}}"#
+priv const ROOT: str = r#"{"type":"message","id":"root","parentId":null,"timestamp":"2026-12-31T17:40:54.477Z","message":{"role":"user","content":"hello","timestamp":42}}"#
+priv const UNKNOWN: str = r#"{"type":"extension_state","id":"ext","parentId":"root","timestamp":"2026-12-31T17:40:54.479Z","future":{"n":1.1234e-9,"emoji":"🌱","v":[true,false,null]}}"#
+
+test "pistore disk: valid unterminated v3 input is lossless, appends use one newline and no rewrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pistore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("source.jsonl")?
+        let before = "\r\n$HEADER\r\n$ROOT\r\n\r\n$UNKNOWN"
+        std.sys.write_text(file, before)?
+        let s = load(file)
+        assert s.error == ""
+        assert s.header == HEADER && s.id == "p1" && s.cwd == "/work"
+        assert s.path == file && s.leaf == "ext" && s.entries.len() == 2
+        assert s.entries[1] == UNKNOWN
+        assert std.sys.Fs.read_text(file)? == before
+        let original_id = std.sys.Fs.stat(file)?.file_id()
+        assert append(mut s, ANSWER) == ""
+        assert std.sys.Fs.stat(file)?.file_id() == original_id
+        let after = std.sys.Fs.read_text(file)?
+        assert after == "$before\n${s.entries[2]}\n"
+        assert piwire.field(s.entries[2], "parentId") == "ext"
+        let reopened = load(file)
+        assert reopened.error == "" && reopened.leaf == s.leaf
+        assert reopened.entries == s.entries
+        assert project(reopened, "").messages.len() == 2
+    }
+}
+
+test "pistore disk: native exclusive creation, structured tool round trip, fork and discovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pistore-host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("logs")?
+        let s = create("/work", dir, "port0")
+        assert s.error == "" && !std.sys.Fs.exists(s.path)?
+        assert append(mut s, r#"{"type":"model_change","provider":"portfixture","modelId":"offline"}"#) == ""
+        assert append(mut s, QUESTION) == ""
+        let branch_point = s.leaf.clone()
+        assert append(mut s, r#"{"type":"message","message":{"role":"assistant","provider":"portfixture","model":"offline","content":[{"type":"toolCall","id":"read-1","name":"read","arguments":{"path":"note.txt"}}],"stopReason":"toolUse"}}"#) == ""
+        assert append(mut s, r#"{"type":"message","message":{"role":"toolResult","toolCallId":"read-1","toolName":"read","isError":false,"content":[{"type":"text","text":"contents\n"}],"durationMs":7}}"#) == ""
+        let saved = load(s.path)
+        assert saved.error == "" && saved.entries == s.entries
+        let p = project(saved, "")
+        assert p.error == "" && p.messages.len() == 3
+        assert piwire.raw(piwire.vector(piwire.raw(p.messages[1], "content"))[0], "arguments") == r#"{"path":"note.txt"}"#
+        assert piwire.field(p.messages[2], "toolCallId") == "read-1"
+        assert piwire.text(p.messages[2]) == "contents\n"
+        let copy = fork_from(saved, branch_point, "/else", dir, "independent")
+        assert copy.error == ""
+        assert append(mut copy, ANSWER) == ""
+        assert resolve(dir, "indep") == copy.path
+        assert latest(dir, "/work") == s.path
+        assert project(load(copy.path), "").messages.len() == 2
+        assert project(load(s.path), "").messages == p.messages
+    }
+}
+
+test "pistore disk: malformed cross-branch edits and retention markers cannot silently lose context" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let other = r#"{"type":"message","id":"side","parentId":null,"message":{"role":"user","content":"sibling"}}"#
+        let unrelated = [
+            r#"{"type":"context_edit","id":"e","parentId":"root","targetId":"side","replacement":null}"#,
+            r#"{"type":"compaction","id":"c","parentId":"root","firstKeptEntryId":"side","tokensBefore":12,"summary":"bad cut"}"#,
+            r#"{"type":"message","id":"first","id":"second","parentId":"root","message":{"role":"user"}}"#,
+        ]
+        for line in unrelated {
+            let before = "$HEADER\n$ROOT\n$other\n$line\n"
+            std.sys.write_text("/input.jsonl", before)?
+            let s = load("/input.jsonl")
+            assert s.error != ""
+            assert append(mut s, QUESTION) != ""
+            assert std.sys.Fs.read_text("/input.jsonl")? == before
+        }
+    }
+}
+
+test "pistore disk: new file, reload, move leaf and append a branch usable after reopening" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/work", "/new/logs", "test")
+        assert !std.sys.Fs.exists(s.path)?
+        assert append(mut s, r#"{"type":"model_change","provider":"fixture","modelId":"offline"}"#) == ""
+        assert append(mut s, QUESTION) == ""
+        let root = s.leaf.clone()
+        assert append(mut s, ANSWER) == ""
+        let left = s.leaf.clone()
+        let reopened = load(s.path)
+        assert reopened.error == "" && reopened.entries == s.entries
+        assert select_leaf(mut reopened, root) == ""
+        assert append(mut reopened, "{\"type\":\"branch_summary\",\"fromId\":\"$left\",\"summary\":\"other direction\"}") == ""
+        let final_session = load(s.path)
+        assert final_session.entries.len() == 4
+        assert final_session.leaf == reopened.leaf
+        let a = project(final_session, left)
+        let b = project(final_session, "")
+        assert piwire.role(a.messages[1]) == .Assistant
+        assert piwire.field(b.messages[1], "role") == "branchSummary"
+        assert piwire.field(b.messages[1], "fromId") == left
+    }
+}
+
+test "pistore disk: malformed JSON, missing or duplicate ids, cycles, absent parents and future versions fail closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let file = "/bad.jsonl"
+        let bad = ["", "  \n", "not json", ROOT, "{}", "[]", r#"{"type":"session","id":1}"#,
+            r#"{"type":"session","id":"new","version":4}"#, "$HEADER\n$ROOT\n{", "$HEADER\n$ROOT\n$ROOT", "$HEADER\n$HEADER",
+            "$HEADER\n$UNKNOWN", "$HEADER\n${ROOT.replace("null", piwire.quote("root"))}",
+            "$HEADER\n{\"type\":\"x\",\"id\":\"a\"}", "$HEADER\n{\"type\":\"x\",\"parentId\":null}"]
+        for data in bad {
+            std.sys.write_text(file, data)?
+            let s = load(file)
+            assert s.error != ""
+            assert append(mut s, QUESTION) != ""
+            assert project(s, "").error != ""
+            assert fork_from(s, "", "/work", "", "copy").error != ""
+            assert std.sys.Fs.read_text(file)? == data
+        }
+        let bytes: Vec<u8> = [255, 10]
+        std.sys.Fs.write(file, bytes)?
+        assert load(file).error != ""
+        assert std.sys.Fs.read(file)? == bytes
+        assert load("/missing").error != ""
+    }
+}
+
+test "pistore disk: collision and stale file errors never advance memory or overwrite existing data" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/w", "/sessions", "same")
+        assert append(mut s, QUESTION) == ""
+        let saved = std.sys.Fs.read_text(s.path)?
+        let clash = create("/w", "/sessions", "same")
+        assert append(mut clash, ANSWER) != ""
+        assert clash.leaf == "" && clash.entries.is_empty()
+        assert std.sys.Fs.read_text(s.path)? == saved
+        let first = s.leaf.clone()
+        std.sys.write_text(s.path, "unrelated file")?
+        assert append(mut s, ANSWER) != ""
+        assert s.entries.len() == 1 && s.leaf == first
+        assert std.sys.Fs.read_text(s.path)? == "unrelated file"
+        std.sys.Fs.remove(s.path)?
+        assert append(mut s, ANSWER) != "" && s.leaf == first
+        assert !std.sys.Fs.exists(s.path)?
+    }
+}
+
+test "pistore discovery: cwd, mtime and header id govern selection, not filename" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let a = "/sessions/one.jsonl"
+        let b = "/sessions/other.jsonl"
+        let c = "/sessions/third.jsonl"
+        std.sys.write_text(a, "$HEADER\n$ROOT\n")?
+        std.sys.write_text(b, HEADER.replace("p1", "p12"))?
+        std.sys.write_text(c, HEADER.replace("p1", "another").replace("/work", "/else"))?
+        std.sys.Fs.set_times(a, .Omit, .Now)?
+        std.sys.Fs.set_times(b, .Omit, .Now)?
+        std.sys.Fs.set_times(c, .Omit, .Now)?
+        std.sys.write_text("/sessions/not-jsonl", HEADER)?
+        std.sys.write_text("/sessions/bad.jsonl", "broken")?
+        std.sys.Fs.set_times("/sessions/bad.jsonl", .Omit, .Now)?
+        assert latest("/sessions", "/work/.") == b
+        assert latest("/sessions", "") == c
+        assert latest("/sessions", "/missing") == ""
+        assert resolve("/sessions", "p") == ""
+        assert resolve("/sessions", "p1") == a
+        assert resolve("/sessions", "ano") == c
+        assert resolve("/sessions", "missing") == ""
+        assert resolve("/sessions", a) == a
+        assert resolve("/sessions", "other.jsonl") == b
+        std.sys.write_text("/sessions/duplicate.jsonl", HEADER)?
+        assert resolve("/sessions", "p1") == ""
+    }
+}
+
+test "pistore fork: selected branch only, copied unknown fields, provenance and independent appends" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let file = "/original.jsonl"
+        std.sys.write_text(file, "$HEADER\n$ROOT\n$UNKNOWN\n")?
+        let s = load(file)
+        assert s.error == ""
+        assert select_leaf(mut s, "root") == ""
+        assert append(mut s, ANSWER) == ""
+        let before = std.sys.Fs.read_text(file)?
+        let forked = fork_from(s, "ext", "/else", "/forks", "copy")
+        assert forked.error == ""
+        assert forked.leaf == "ext" && forked.id == "copy" && forked.cwd == "/else"
+        assert forked.entries == [ROOT, UNKNOWN]
+        assert piwire.raw(forked.header, "meta") == r#"{"future":true}"#
+        assert piwire.field(forked.header, "parentSession") == file
+        assert load(forked.path).entries == forked.entries
+        assert append(mut forked, QUESTION) == ""
+        assert load(forked.path).leaf == forked.leaf
+        assert std.sys.Fs.read_text(file)? == before
+        assert fork_from(s, "missing", "/else", "/forks", "bad").error != ""
+        let active = fork_from(s, "", "/w", "", "copy")
+        assert active.error == "" && active.path == "" && active.leaf == s.leaf
+        assert active.entries.len() == 2 && active.entries[1] == s.entries[2]
+    }
+}
+
+test "pistore fork: rebuild global labels for selected targets and repair retained label boundaries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let s = create("/work", "", "labels")
+        assert append(mut s, QUESTION) == ""
+        let root = s.leaf.clone()
+        assert append(mut s, "{\"type\":\"label\",\"targetId\":\"$root\",\"label\":\"old\"}") == ""
+        let bookmark = s.leaf.clone()
+        assert append(mut s, ANSWER) == ""
+        let kept = s.leaf.clone()
+        let body = "{\"type\":\"compaction\",\"firstKeptEntryId\":\"$bookmark\",\"summary\":\"summary\",\"tokensBefore\":20}"
+        assert append(mut s, body) == ""
+        let fork_point = s.leaf.clone()
+        assert select_leaf(mut s, root) == ""
+        assert append(mut s, QUESTION) == ""
+        let other = s.leaf.clone()
+        assert append(mut s, "{\"type\":\"label\",\"targetId\":\"$other\",\"label\":\"exclude\"}") == ""
+        assert append(mut s, "{\"type\":\"label\",\"targetId\":\"$root\",\"label\":\"latest\",\"opaque\":42}") == ""
+        let copy = fork_from(s, fork_point, "/target", "/logs", "labels-copy")
+        assert copy.error == ""
+        assert label(copy, root) == "latest"
+        assert label(copy, other) == ""
+        assert copy.entries.len() == 4
+        assert piwire.field(copy.entries[1], "parentId") == root
+        assert piwire.field(copy.entries[2], "firstKeptEntryId") == kept
+        assert piwire.field(copy.entries[3], "parentId") == fork_point
+        assert piwire.raw(copy.entries[3], "opaque") == "42"
+        assert piwire.field(copy.entries[3], "timestamp") == piwire.field(s.entries[6], "timestamp")
+        let saved = load(copy.path)
+        assert saved.error == ""
+        assert project(saved, "").messages == project(s, fork_point).messages
+        assert append(mut s, "{\"type\":\"label\",\"targetId\":\"$root\"}") == ""
+        let cleared = fork_from(s, fork_point, "/work", "", "cleared")
+        assert label(cleared, root) == "" && cleared.entries.len() == 3
+    }
+}
+
+test "pistore migration: v2 preserves tree links and exact numeric fields while upgrading hookMessage" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let header = r#"{"type":"session","id":"v2","cwd":"/work","version":2}"#
+        let row = r#"{"type":"message","id":"hook","parentId":"root","message":{"role":"hookMessage","content":"important","details":{"n":9007199254740993}}}"#
+        std.sys.write_text("/v2.jsonl", "$header\n$ROOT\n$row\n")?
+        let s = load("/v2.jsonl")
+        assert s.error == "" && s.leaf == "hook"
+        assert piwire.field(s.entries[1], "parentId") == "root"
+        let p = project(s, "")
+        assert p.error == "" && p.messages.len() == 2
+        assert piwire.field(p.messages[1], "role") == "custom"
+        assert piwire.raw(p.messages[1], "details") == r#"{"n":9007199254740993}"#
+        assert append(mut s, QUESTION) == ""
+        assert append(mut s, ANSWER) == ""
+        assert load(s.path).entries == s.entries
+    }
+}
+
+test "pistore disk: oversized header is excluded from discovery but loads explicitly, including long UTF-8 records" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let large = "🌱"
+        for _ in 0..19 { large = "$large$large" }
+        let header = "{\"type\":\"session\",\"id\":\"huge\",\"version\":3,\"metadata\":\"$large\"}"
+        let line = "{\"type\":\"message\",\"id\":\"long\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"$large\"}}"
+        std.sys.write_text("/long.jsonl", "$header\n$line")?
+        std.sys.write_text("/normal.jsonl", "$HEADER\n$ROOT\n")?
+        assert resolve("/", "huge") == ""
+        assert latest("/", "") == "/normal.jsonl"
+        let s = load("/long.jsonl")
+        assert s.error == ""
+        assert s.header == header && s.entries[0] == line
+        assert piwire.text(project(s, "").messages[0]) == large
+    }
+}
+
+test "pistore migration: legacy linear compaction index, hook role, opaque data and atomic first append" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let file = "/legacy.jsonl"
+        let header = r#"{"type":"session","id":"old","cwd":"/work","meta":123}"#
+        let intro = r#"{"type":"message","message":{"role":"user","content":"ignored"}}"#
+        let kept = r#"{"type":"message","message":{"role":"hookMessage","content":"keep this","opaque":[1,2]}}"#
+        let cut = r#"{"type":"compaction","firstKeptEntryIndex":2,"summary":"handoff","tokensBefore":2}"#
+        let original = "$header\n$intro\n$kept\n$cut\n"
+        std.sys.write_text(file, original)?
+        let s = load(file)
+        assert s.error == ""
+        assert piwire.raw(s.header, "version") == "3" && piwire.raw(s.header, "meta") == "123"
+        let first = piwire.field(s.entries[0], "id")
+        let second = piwire.field(s.entries[1], "id")
+        assert first.len() == 8 && first != second
+        assert piwire.raw(s.entries[0], "parentId") == "null"
+        assert piwire.field(s.entries[1], "parentId") == first
+        assert piwire.field(s.entries[2], "firstKeptEntryId") == second
+        assert piwire.raw(s.entries[2], "firstKeptEntryIndex") == ""
+        let p = project(s, "")
+        assert p.messages.len() == 2
+        assert piwire.field(p.messages[1], "role") == "custom"
+        assert piwire.raw(p.messages[1], "opaque") == "[1,2]"
+        assert std.sys.Fs.read_text(file)? == original
+        assert append(mut s, QUESTION) == ""
+        assert load(file).entries == s.entries
+        assert piwire.raw(load(file).header, "version") == "3"
+    }
+}

@@ -1,0 +1,178 @@
+namespace pishell
+
+// Head truncation for ls/find/grep. Count every selected row, even when the
+// retained prefix ends exactly at the byte boundary (Pi #9276).
+priv struct Rows {
+    text: str = ""
+    bytes: u64 = 0
+    count: u64 = 0
+    kept: u64 = 0
+    extra: bool = false
+    shortened: bool = false
+}
+
+priv fn add_row(mut rows: Rows, line: str) {
+    if rows.count > 0 { rows.bytes += 1 }
+    rows.bytes += line.len()
+    rows.count += 1
+    if rows.bytes > MAX_BYTES { return }
+    if rows.kept > 0 { rows.text.push("\n") }
+    rows.text.push(line)
+    rows.kept += 1
+}
+
+priv fn listing(name: str, limit: u64, move rows: Rows) -> piwire.ToolResult {
+    if rows.count == 0 {
+        let text = match name {
+            "grep" => "No matches found"
+            "find" => "No files found matching pattern"
+            _ => "(empty directory)"
+        }
+        return piwire.ToolResult { text }
+    }
+    let notes: Vec<str> = []
+    let fields: Vec<str> = []
+    if rows.extra {
+        let (key, what) = match name {
+            "grep" => ("matchLimitReached", "matches")
+            "find" => ("resultLimitReached", "results")
+            _ => ("entryLimitReached", "entries")
+        }
+        let msg = "$limit $what limit reached. Use limit=${limit * 2} for more"
+        if name != "ls" { msg.push(", or refine pattern") }
+        notes.push(move msg)
+        fields.push("\"$key\":$limit")
+    }
+    if rows.bytes > MAX_BYTES {
+        let info = truncation(rows.text, "bytes", rows.count, rows.bytes, rows.kept, false, MAX_SAFE_INTEGER)
+        fields.push("\"truncation\":$info")
+        notes.push("${format_size(MAX_BYTES)} limit reached")
+    }
+    if rows.shortened {
+        notes.push("Some lines truncated to 500 chars. Use read tool to see full lines")
+        fields.push("\"linesTruncated\":true")
+    }
+    let details = ""
+    if !notes.is_empty() {
+        rows.text.push("\n\n[${std.text.join(notes, ". ")}]")
+        details = "{${std.text.join(fields, ",")}}"
+    }
+    piwire.ToolResult { text: rows.text, details }
+}
+
+priv fn run_ls(dir: str, limit: u64, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        e => return piwire.tool_error("Cannot read directory: $e")
+    }
+    if cancelled() { return piwire.tool_error("Operation aborted") }
+    entries.sort_by_key { entry => std.text.lower(entry.name) }
+    let rows = Rows {}
+    for entry in entries {
+        if cancelled() { return piwire.tool_error("Operation aborted") }
+        if rows.count == limit {
+            rows.extra = true
+            break
+        }
+        let path = std.path.join(dir, entry.name)
+        let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { continue }
+        if st.kind is .Dir { add_row(mut rows, "${entry.name}/") } else { add_row(mut rows, entry.name) }
+    }
+    listing("ls", limit, move rows)
+}
+
+priv fn strip_dot_slash(pattern: str) -> str {
+    let i: u64 = 0
+    while i + 1 < pattern.len() && pattern.byte(i) == '.' && pattern.byte(i + 1) == '/' { i += 2 }
+    pattern[i..].clone()
+}
+
+// Stop .gitignore inheritance at the innermost repository, including worktrees
+// where .git is a file. Outside a repo inherit from the caller's search tree.
+priv fn ignore_base(dir: str, cwd: str) -> (str, bool) needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { return (at, true) }
+        let parent = std.path.parent(at) ?? break
+        at = parent
+    }
+    let base = std.sys.Fs.resolve(cwd) ?? dir.clone()
+    if std.path.is_under_in(.Posix, dir, base) { return (base, false) }
+    (dir.clone(), false)
+}
+
+priv fn rg_command(dir: str, cwd: str) -> std.sys.Command needs { std.sys.Fs } {
+    let cmd = std.sys.command("rg")
+    std.sys.in_dir(mut cmd, dir)
+    // Do not read RIPGREP_CONFIG_PATH, or a user's global excludes. Paths are
+    // NUL-delimited so neither whitespace nor ':'/'-' can be mistaken for framing.
+    cmd.args = ["--no-config", "--no-ignore-global", "--color=never", "--hidden", "--null"]
+    let root = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let (base, repo) = ignore_base(root, cwd)
+    if !repo { std.sys.arg(mut cmd, "--no-require-git") }
+    if base == root { std.sys.arg(mut cmd, "--no-ignore-parent") }
+    cmd
+}
+
+priv fn rg_error(done: Completion) -> str {
+    if !done.error.is_empty() { return done.error.clone() }
+    if done.code == 0 || done.code == 1 { return "" }
+    if !done.diagnostic.is_empty() { return done.diagnostic.clone() }
+    "ripgrep exited with code ${done.code}"
+}
+
+priv fn local_path(path: str) -> str fails { Invalid } {
+    if !path.starts_with("file://") { return path.clone() }
+    let raw = path[7..]
+    if !(raw.starts_with("/") || raw.starts_with("localhost/")) { fail Invalid { message: "Not a local file URL" } }
+    let start: u64 = if raw.starts_with("/") { 0 } else { 9 }
+    let end = std.bytes.find_byte2(raw, start, raw.len(), '?', '#')
+    let part = raw[start..end]
+    if part.contains("%2F") || part.contains("%2f") { fail Invalid { message: "Encoded slash in file URL" } }
+    let decoded = ""
+    std.url.decode_segment(part, mut decoded) catch {
+        std.Malformed { .. } => fail Invalid { message: "Invalid file URL" }
+    }
+    if decoded.contains("\0") { fail Invalid { message: "NUL in file URL" } }
+    decoded
+}
+
+priv fn plain_spaces(s: str) -> str {
+    let clean = ""
+    for c in s.chars() {
+        let n: u32 = c
+        if n == 0xa0 || (n >= 0x2000 && n <= 0x200a) || n == 0x202f || n == 0x205f || n == 0x3000 {
+            clean.push(" ")
+        } else { std.text.push_char(mut clean, c) }
+    }
+    clean
+}
+
+// Try only the spelling supplied by the caller before Pi's Unicode fallbacks.
+// A dangling link, permission error, or ENOTDIR must not fall through to a sibling.
+priv fn run_search(name: str, args: Arguments, cwd: str, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let input = local_path(args.path) catch { Invalid { message } => return piwire.tool_error(message) }
+    let written = std.path.normalize(std.path.join(cwd, input))
+    let path = written.clone()
+    let first = try std.sys.Fs.lstat(path)
+    if first is .Err(e) {
+        if !(e.kind is .NotFound) { return piwire.tool_error("Could not check $path: $e") }
+        let plain = plain_spaces(input)
+        if plain == input { return piwire.tool_error("Path not found: $written") }
+        path = std.path.normalize(std.path.join(cwd, plain))
+    }
+    if cancelled() { return piwire.tool_error("Operation aborted") }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => {
+            if e.kind is .NotFound { return piwire.tool_error("Path not found: $written") }
+            return piwire.tool_error("Could not check $path: $e")
+        }
+    }
+    if cancelled() { return piwire.tool_error("Operation aborted") }
+    if name == "grep" {
+        if !(st.kind is .Dir | .File) { return piwire.tool_error("Not a directory or regular file: $path") }
+        return run_grep(path, cwd, st.kind is .Dir, args, cancelled)
+    }
+    if !(st.kind is .Dir) { return piwire.tool_error("Not a directory: $path") }
+    if name == "ls" { return run_ls(path, args.limit, cancelled) }
+    run_find(path, cwd, args, cancelled)
+}

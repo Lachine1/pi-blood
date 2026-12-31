@@ -1,0 +1,64 @@
+// Replay Pi system-message patches before declaring a new toolset. See
+// packages/ai/src/utils/transcript.ts and packages/agent/src/agent-loop.ts.
+namespace piagent
+
+priv fn public_schema(tool: str) -> str {
+    let fields: Vec<str> = []
+    for key in ["name", "description", "parameters", "constrainedSampling"] {
+        let value = piwire.raw(tool, key)
+        if !value.is_empty() { fields.push("${piwire.quote(key)}:$value") }
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn apply_section_delta(mut sections: Map<str, str>, patch: str) {
+    let doc = std.json.Value.parse(patch) ?? .Null
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i).is_null() {
+                let _ = sections.shift_remove(keys.get(i))
+            } else { sections.insert(keys.get(i).clone(), values.get(i).encode()) }
+        }
+    }
+}
+
+priv fn system_delta(messages: Vec<str>, tools: Vec<str>, prompt: Prompt, now: u64) -> str {
+    let previous: Map<str, str> = Map.new()
+    let sections: Map<str, str> = Map.new()
+    let current: Map<str, str> = Map.new()
+    let next: Map<str, str> = Map.new()
+    for msg in messages {
+        if piwire.role(msg) != .System { continue }
+        apply_section_delta(mut sections, piwire.raw(msg, "sections"))
+        for item in piwire.vector(piwire.raw(msg, "toolsRemoved")) {
+            let _ = previous.shift_remove(piwire.field(item, "name"))
+        }
+        for item in piwire.vector(piwire.raw(msg, "toolsAdded")) {
+            previous.insert(piwire.field(item, "name"), public_schema(item))
+        }
+    }
+    apply_section_delta(mut next, prompt.sections)
+    for tool in tools { current.insert(piwire.field(tool, "name"), public_schema(tool)) }
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    let changes: Vec<str> = []
+    current.for_each { key, declaration =>
+        if (previous.get(key) ?? "") != declaration { add.push(declaration.clone()) }
+    }
+    previous.for_each { key, declaration =>
+        if (current.get(key) ?? "") != declaration { remove.push("{\"name\":${piwire.quote(key)}}") }
+    }
+    next.for_each { key, v =>
+        if (sections.get(key) ?? "") != v { changes.push("${piwire.quote(key)}:$v") }
+    }
+    sections.for_each { key, _ =>
+        if !next.contains(key) { changes.push("${piwire.quote(key)}:null") }
+    }
+    if add.is_empty() && remove.is_empty() && changes.is_empty() { return "" }
+    let msg = "{\"role\":\"system\",\"content\":\"\",\"timestamp\":$now"
+    if !changes.is_empty() { msg.push(",\"sections\":{${std.text.join(changes, ",")}}") }
+    if !add.is_empty() { msg.push(",\"toolsAdded\":${piwire.array(add)}") }
+    if !remove.is_empty() { msg.push(",\"toolsRemoved\":${piwire.array(remove)}") }
+    msg.push("}")
+    msg
+}

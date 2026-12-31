@@ -1,0 +1,69 @@
+// Pi v1.12.0, Anthropic Messages, API-key mode. Auth is not part of the
+// request JSON, diagnostics or emitted events; piai owns HTTP and retries.
+namespace pianthropic
+
+priv const ORIGIN: str = "https://api.anthropic.com"
+
+priv fn endpoint(base: str) -> str {
+    if base.is_empty() { return "$ORIGIN/v1/messages" }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let root = base[..end]
+    if root == ORIGIN || root == "$ORIGIN/v1" { return "$ORIGIN/v1/messages" }
+    // Only explicit, canonical loopback URLs may override the origin in tests.
+    // piai performs its own URL validation and pins localhost to 127.0.0.1.
+    if !root.starts_with("http://") || root.len() > 8192 { return "" }
+    let url = if root.ends_with("/v1") { "$root/messages" } else { "$root/v1/messages" }
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    if u.text != url || !u.userinfo.is_empty() || u.port == .Some(0) || u.query.is_some() || u.fragment.is_some() { return "" }
+    match u.host {
+        "127.0.0.1" | "localhost" | "[::1]" => url
+        _ => ""
+    }
+}
+
+priv fn prepare(req: piwire.Request) -> Result<piai.Post, str> {
+    if req.api != "anthropic-messages" { return .Err("Unsupported provider API") }
+    let url = endpoint(req.base_url)
+    if url.is_empty() { return .Err("Invalid Anthropic Messages base URL") }
+    let local = url.starts_with("http://")
+    if !local && req.api_key.is_empty() { return .Err("Missing Anthropic API key") }
+    if req.api_key.contains("sk-ant-oat") { return .Err("Anthropic OAuth is unsupported; use an API key") }
+    for i in 0..req.api_key.len() {
+        let c = req.api_key.byte(i)
+        if c <= ' ' || c >= 127 { return .Err("Invalid Anthropic API key header") }
+    }
+    let body = request_body(req)
+    if body.is_empty() { return .Err("Invalid Anthropic model, messages, tools or thinking options") }
+    if body.len() > 33_554_432 { return .Err("Anthropic request exceeds 32 MiB") }
+    let headers: Vec<piai.Header> = [
+        piai.Header { name: "Content-Type", value: "application/json" },
+        piai.Header { name: "Accept", value: "text/event-stream" },
+        piai.Header { name: "anthropic-version", value: "2023-06-01" }
+    ]
+    if !req.api_key.is_empty() { headers.push(piai.Header { name: "x-api-key", value: req.api_key.clone() }) }
+    if budget(req.thinking) != 0 && !adaptive(req.model) {
+        headers.push(piai.Header { name: "anthropic-beta", value: "interleaved-thinking-2025-05-14" })
+    }
+    .Ok(piai.Post { url, body, headers, timeout_ms: req.timeout_ms, retries: req.retries, allow_loopback_http: local })
+}
+
+/// Complete a single streaming Messages request. Callbacks run synchronously.
+/// Only a validated, complete tool_use turn can return executable calls.
+pub fn complete(req: piwire.Request, cancelled: () -> bool, emit: str -> ()) -> piwire.Answer needs { std.sys.Clock, piai.Curl } {
+    if cancelled() { return piwire.aborted() }
+    let post = match prepare(req) {
+        .Ok(request) => request
+        .Err(message) => return piwire.failure(message)
+    }
+    let stream = Stream {}
+    let decoder = piai.Sse.new()
+    // post polls cancelled on both sides of every libcurl step, immediately
+    // before delivering each bounded read. Keep the two callbacks disjoint:
+    // a caller's cancellation closure can itself have mutable captures.
+    let response = piai.post(post, cancelled) { bytes => feed(mut stream, mut decoder, bytes, false, { => false }, emit) }
+    if !response.aborted && response.error.is_empty() && needs_tail(stream) && !stream.aborted && stream.error.is_empty() {
+        let _ = feed(mut stream, mut decoder, "", true, cancelled, emit)
+    }
+    finish(stream, response, cancelled, emit)
+}

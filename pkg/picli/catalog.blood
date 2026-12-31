@@ -1,0 +1,51 @@
+// Load only the chat adapters compiled into this build. The source generator verifies
+// Pi's published model data. No model discovery requests or executable config here.
+namespace picli
+
+priv fn extend_catalog(mut models: Vec<Model>, providers: std.json.Value) needs { std.sys.Env } fails { UsageError } {
+    let configured: Map<str, u64> = Map.new()
+    for i in 0..models.len() { configured.insert(reference(models[i]), i) }
+    for chunk in pinned_catalog() {
+        let catalog_data = std.json.Value.parse(chunk) catch {
+            std.json.Bad { .. } => fail UsageError { message: "Invalid built-in catalog" }
+        }
+        if catalog_data.len() == 0 { continue }
+        let first = catalog_data.at(0) ?? .Null
+        let provider = string_field(first, "provider")
+        let parent = providers.get(provider) ?? .Null
+        let overrides = parent.get("modelOverrides") ?? .Null
+        let origin = string_field(first, "baseUrl")
+        let base = provider_env(provider, "BASE_URL")
+        if base.is_empty() { base = string_field(parent, "baseUrl") }
+        if base.is_empty() { base = origin.clone() }
+        check_base(base)?
+        for i in 0..catalog_data.len() {
+            let .Some(item) = catalog_data.at_view(i) else { continue }
+            let id = string_field(item, "id")
+            let override = overrides.get(id) ?? .Null
+            let row = Model { provider: provider.clone(), id: id.clone(), base_url: base.clone() }
+            row.name = string_field(item, "name")
+            row.api = string_field(parent, "api")
+            if row.api.is_empty() { row.api = string_field(item, "api") }
+            if item.get_view("maxTokens") is .Some(v) { row.max_tokens = v.as_u64() ?? 0 }
+            if item.get_view("contextWindow") is .Some(v) { row.context_window = v.as_u64() ?? 0 }
+            if item.get_view("reasoning") is .Some(v) { row.reasoning = v.as_bool() ?? false }
+            if base == origin && item.get_view("cost") is .Some(v) { row.cost = v.encode() }
+            if override.is_object() {
+                if override.get_view("maxTokens") is .Some(v) { row.max_tokens = v.as_u64() ?? row.max_tokens }
+                if override.get_view("contextWindow") is .Some(v) { row.context_window = v.as_u64() ?? row.context_window }
+                if override.get_view("reasoning") is .Some(v) { row.reasoning = v.as_bool() ?? row.reasoning }
+            }
+            if configured.get_view(reference(row)) is .Some(index) {
+                // Local entries and the original two completions aliases keep their API
+                // and base URL. Never attach standard prices to a privately routed model.
+                if models[index].base_url == origin {
+                    if models[index].context_window == 0 { models[index].context_window = row.context_window }
+                    if models[index].max_tokens == 0 { models[index].max_tokens = row.max_tokens }
+                    if models[index].name.is_empty() { models[index].name = row.name.clone() }
+                    if models[index].cost.is_empty() { models[index].cost = row.cost.clone() }
+                }
+            } else { models.push(row) }
+        }
+    }
+}

@@ -1,0 +1,157 @@
+namespace piui
+
+// Streaming-friendly inline markup: incomplete delimiters stay literal until
+// the closing token arrives. Links are text, never OSC 8 or active terminal URLs.
+priv fn inline_text(mut line: Rich, text: str, base: str, depth: u64, colors: Palette) {
+    if depth >= 4 {
+        put(mut line, text, base)
+        return
+    }
+    let pos: u64 = 0
+    let start: u64 = 0
+    let link_limit = text.len()
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if b == '\\' && pos + 1 < text.len() {
+            pos = scalar(text, pos + 1).1
+            continue
+        }
+        if b == '[' && pos < link_limit {
+            let mid = text.find_from("](", pos + 1) ?? text.len()
+            if mid < text.len() {
+                let end = text.find_from(")", mid + 2) ?? text.len()
+                if end < text.len() {
+                    put(mut line, text[start..pos], base)
+                    let label = text[pos + 1..mid]
+                    let target = text[mid + 2..end]
+                    put(mut line, label, "4;${colors.blue}")
+                    if target != label { put(mut line, " ($target)", colors.muted) }
+                    pos = end + 1
+                    start = pos
+                    continue
+                }
+            }
+            link_limit = pos
+        }
+        if b != '*' && b != '_' && b != '`' && b != '~' {
+            pos += 1
+            continue
+        }
+        let double = pos + 1 < text.len() && text.byte(pos + 1) == b
+        if (b == '~' && !double) || (b == '_' && pos > 0 && word_kind(text.byte(pos - 1)) == 1) {
+            pos += 1
+            continue
+        }
+        let token: u64 = if double { 2 } else { 1 }
+        let left = pos + token
+        let tag = text[pos..left]
+        let end = text.find_from(tag, left) ?? text.len()
+        if end == text.len() || end == left || (b != '`' && text.byte(left) == ' ') {
+            pos = left
+            continue
+        }
+        put(mut line, text[start..pos], base)
+        if b == '`' { put(mut line, text[left..end], colors.violet) }
+        else {
+            let attr = if b == '~' { "9" } else if double { "1" } else { "3" }
+            let style = if base.is_empty() { attr } else { "$attr;$base" }
+            inline_text(mut line, text[left..end], style, depth + 1, colors)
+        }
+        pos = end + token
+        start = pos
+    }
+    put(mut line, text[start..], base)
+}
+
+priv fn code_line(mut line: Rich, text: str, colors: Palette) {
+    put(mut line, "  ", "")
+    let i: u64 = 0
+    let plain_start: u64 = 0
+    while i < text.len() {
+        let start = i
+        let ch = text.byte(i)
+        i += 1
+        let style = ""
+        if ch == '#' || (ch == '/' && i < text.len() && text.byte(i) == '/') {
+            i = text.len()
+            style = colors.muted.clone()
+        } else if ch == '"' || ch == '\'' || ch == '`' {
+            while i < text.len() {
+                let c = text.byte(i)
+                i += 1
+                if c == ch { break }
+                if c == '\\' && i < text.len() { i += 1 }
+            }
+            style = colors.syntax_string.clone()
+        } else if word_kind(ch) == 1 {
+            while i < text.len() && word_kind(text.byte(i)) == 1 { i += 1 }
+            if ch >= '0' && ch <= '9' { style = colors.green.clone() }
+            else {
+                let word = text[start..i]
+                style = match word {
+                    "if" | "else" | "for" | "in" | "match" | "while" | "return" | "true" | "false" | "null" |
+                    "let" | "var" | "pub" | "mut" | "const" | "fn" | "def" | "struct" | "class" | "function" |
+                    "import" | "from" | "export" | "async" | "await" | "new" | "try" | "catch" | "throw" => colors.blue.clone()
+                    "console" | "document" | "window" | "JSON" | "Math" | "Promise" | "Array" | "String" | "Object" => colors.violet.clone()
+                    _ => ""
+                }
+            }
+        }
+        if !style.is_empty() {
+            put(mut line, text[plain_start..start], colors.text)
+            put(mut line, text[start..i], style)
+            plain_start = i
+        }
+    }
+    put(mut line, text[plain_start..], colors.text)
+}
+
+priv fn list_marker(text: str) -> u64 {
+    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") { return 2 }
+    let pos: u64 = 0
+    while pos < text.len() && text.byte(pos) >= '0' && text.byte(pos) <= '9' { pos += 1 }
+    if pos > 0 && pos + 1 < text.len() && (text.byte(pos) == '.' || text.byte(pos) == ')') && text.byte(pos + 1) == ' ' {
+        return pos + 2
+    }
+    0
+}
+
+priv fn markdown(mut lines: Vec<str>, text: str, width: u64, base: str, bg: str, colors: Palette, inset: u64) {
+    let fence = ""
+    let space = false
+    for raw in text.split("\n") {
+        let line = Rich {}
+        if space && !raw.is_empty() { lines.push(blank(width, bg)) }
+        space = false
+        if !fence.is_empty() {
+            if raw.starts_with(fence) {
+                put(mut line, "```", colors.muted)
+                fence = ""
+                space = true
+            } else { code_line(mut line, raw, colors) }
+        } else if raw.starts_with("```") || raw.starts_with("~~~") {
+            fence = raw[..3]
+            put(mut line, "```", colors.muted)
+            put(mut line, raw[3..], colors.muted)
+        } else if raw == "---" || raw == "***" || raw == "___" {
+            put(mut line, repeated("─", sub(width, 2 * inset)), colors.muted)
+        } else {
+            let heading: u64 = 0
+            while heading < raw.len() && raw.byte(heading) == '#' { heading += 1 }
+            let marker = list_marker(raw)
+            if heading > 0 && heading <= 6 && heading < raw.len() && raw.byte(heading) == ' ' {
+                let style = if heading == 1 { "1;4;${colors.yellow}" } else { "1;${colors.yellow}" }
+                if heading > 2 { put(mut line, raw[..heading + 1], style) }
+                inline_text(mut line, raw[heading + 1..], style, 0, colors)
+                space = true
+            } else if raw.starts_with("> ") {
+                put(mut line, "│ ", colors.muted)
+                inline_text(mut line, raw[2..], "3;${colors.muted}", 0, colors)
+            } else if marker > 0 {
+                put(mut line, raw[..marker], colors.violet)
+                inline_text(mut line, raw[marker..], base, 0, colors)
+            } else { inline_text(mut line, raw, base, 0, colors) }
+        }
+        paint_inset(mut lines, line, width, bg, inset)
+    }
+}

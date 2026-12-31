@@ -1,0 +1,169 @@
+namespace picli
+
+// Every invocation gets a new in-memory filesystem and environment. In particular,
+// neither the developer's shell credentials nor their agent directory are visible.
+test "picli: isolated defaults, modes and the option terminator" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        let opts = parse([], "/src/one:two")
+        assert opts.error == ""
+        assert opts.action == ""
+        assert opts.agent_dir == "/user/.pi-blood/agent"
+        assert opts.session_dir == "/user/.pi-blood/agent/sessions/--src-one-two--"
+        assert opts.mode == "text" && !opts.print && !opts.trusted && !opts.offline
+        assert opts.tui_mode == "fullscreen" && opts.theme == "dark"
+        assert opts.prompt == "" && opts.additional_prompts.is_empty()
+        assert opts.provider == "openai" && opts.api == "openai-completions"
+        assert opts.model == "gpt-4o-mini"
+        assert opts.base_url == "https://api.openai.com/v1" && opts.api_key == ""
+        assert std.text.join(opts.tools, ",") == "read,bash,edit,write"
+        assert !std.sys.Fs.exists(opts.agent_dir)?
+        let args = parse(["--mode", "json", "-p", "--tui-mode=regular", "--", "-dash", "--model", "ok"], "/src")
+        assert args.error == ""
+        assert args.mode == "json" && args.print && args.tui_mode == "regular"
+        assert args.prompt == "-dash"
+        assert args.additional_prompts.len() == 2
+        assert args.additional_prompts[0] == "--model" && args.additional_prompts[1] == "ok"
+        assert parse(["--print", "---\ntitle: x\n---\nHello"], "/src").prompt.starts_with("---")
+        let rpc = parse(["--mode", "rpc", "--no-session"], "/src")
+        assert rpc.mode == "rpc" && !rpc.print && rpc.prompt == "" && rpc.no_session
+    }
+}
+
+test "picli: built-in themes follow CLI, trusted project, user and default order" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/src/.pi")?
+        std.sys.write_text("/cfg/settings.json", r#"{"theme":"light"}"#)?
+        std.sys.write_text("/src/.pi/settings.json", r#"{"theme":"dark"}"#)?
+        assert parse(["-na"], "/src").theme == "light"
+        let trusted = parse(["-a"], "/src")
+        assert trusted.error == "" && trusted.theme == "dark"
+        let light = parse(["-a", "--use-theme", "light"], "/src")
+        assert light.error == "" && light.theme == "light"
+        let dark = parse(["--use-theme=dark"], "/src")
+        assert dark.error == "" && dark.theme == "dark"
+        assert parse(["--theme", "./custom.json"], "/src").error.contains("--theme")
+        assert parse(["--use-theme", "custom"], "/src").error.contains("--use-theme")
+        assert parse(["--use-theme"], "/src").error.contains("--use-theme")
+        std.sys.write_text("/cfg/settings.json", r#"{"theme":"./custom.json"}"#)?
+        assert parse([], "/src").error.contains("theme")
+        assert parse(["--use-theme", "light"], "/src").theme == "light"
+        assert help().contains("--use-theme")
+        std.sys.write_text("/cfg/settings.json", r#"{"quietStartup":"header","terminal":{"trueColor":false}}"#)?
+        std.sys.write_text("/src/.pi/settings.json", r#"{"quietStartup":true,"terminal":{"trueColor":true}}"#)?
+        let isolated = parse(["--no-approve"], "/src")
+        assert isolated.quiet_startup == "details" && isolated.true_color == .Some(false)
+        let verbose = parse(["--approve", "--verbose"], "/src")
+        assert verbose.quiet_startup == "all" && verbose.verbose && verbose.true_color == .Some(true)
+        std.sys.Env.Test.set("PI_HARDWARE_CURSOR", "1")
+        assert parse(["-na"], "/src").hardware_cursor
+        std.sys.write_text("/cfg/settings.json", r#"{"showHardwareCursor":false,"editorPaddingX":40,"outputPad":0,"hideThinkingBlock":true}"#)?
+        let spaced = parse(["-na"], "/src")
+        assert spaced.editor_padding == 3 && spaced.output_padding == 0 && spaced.hide_thinking
+        assert !spaced.hardware_cursor
+    }
+}
+
+test "picli: upstream fixture invocation is explicit and loads no extensions" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "fake-test-only")
+        let opts = parse([
+            "--offline", "--no-extensions", "--no-mcp", "--no-approve", "--no-context-files",
+            "--no-skills", "--no-prompt-templates", "--no-themes", "-e", "../ref/plan-fixture.ts",
+            "--model", "portfixture/offline", "--tools", "read", "--session-dir", "../sessions",
+            "--mode", "json", "Read note.txt and quote its contents."
+        ], "/src/fixture")
+        assert opts.error == ""
+        assert opts.provider == "portfixture" && opts.model == "offline" && opts.thinking == "off"
+        assert opts.agent_dir == "/cfg" && opts.session_dir == "/src/sessions"
+        assert opts.offline && opts.no_extensions && opts.no_mcp && !opts.trusted
+        assert opts.no_context && opts.no_skills && opts.no_templates
+        assert opts.extensions.len() == 1 && opts.extensions[0] == "/src/ref/plan-fixture.ts"
+        assert opts.tools.len() == 1 && opts.tools[0] == "read"
+        assert opts.api_key == "" && opts.base_url == "" && opts.fixture == ""
+        assert opts.prompt == "Read note.txt and quote its contents."
+        let scripted = parse(["--fixture", "script.json", "--no-session"], "/src")
+        assert scripted.error == "" && scripted.fixture == "/src/script.json"
+        assert scripted.provider == "portfixture" && scripted.model == "offline"
+        assert scripted.no_session && scripted.session_dir == "" && scripted.api_key == ""
+        assert parse(["--offline"], "/src").provider == "openai"
+        assert parse(["--fixture", "script", "--model", "openai/demo"], "/src").error.contains("--fixture")
+    }
+}
+
+test "picli: session selectors, names, IDs and lookup directories" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("PI_CODING_AGENT_SESSION_DIR", "~/history")
+        let forked = parse(["--fork", "abc", "--session-id", "repo-1.2_ok", "-n", "  work  "], "/src")
+        assert forked.error == ""
+        assert forked.fork_session == "abc" && forked.session_id == "repo-1.2_ok"
+        assert forked.name == "work" && forked.session_dir == "/user/history"
+        assert parse(["--session", "file.jsonl"], "/src").session == "/src/file.jsonl"
+        assert parse(["-c", "--session-dir", "../data"], "/src").session_dir == "/data"
+        assert parse(["--continue"], "/src").continue_recent
+        assert parse(["-r"], "/src").resume
+        let ephemeral = parse(["--no-session", "--session-id", "one"], "/src")
+        assert ephemeral.error == "" && ephemeral.session_id == "one"
+        assert !std.sys.Fs.exists("/user/history")?
+        assert parse(["--session-id", "../bad"], "/src").error.contains("--session-id")
+        assert parse(["--session-id", "id", "-c"], "/src").error.contains("--session-id")
+        assert parse(["--fork", "abc", "--no-session"], "/src").error.contains("--fork")
+        assert parse(["--fork", "abc", "--session", "abc"], "/src").error.contains("--fork")
+    }
+}
+
+test "picli: help and version avoid configuration; invalid options are actionable" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        assert parse(["-h"], "/src").action == "help"
+        assert parse(["--version"], "/src").action == "version"
+        assert help().contains("Usage:") && help().contains("--model") && help().contains("--no-session")
+        assert help().contains("--approve") && help().contains("OPENAI_BASE_URL")
+        let unknown = parse(["--bogus=private-value"], "/src")
+        assert unknown.error.contains("Unknown option: --bogus")
+        assert !unknown.error.contains("private-value")
+        assert parse(["-z"], "/src").error.contains("-z")
+        assert parse(["--mode", "--print"], "/src").error.contains("--mode")
+        assert parse(["--mode", "yaml"], "/src").error.contains("mode")
+        assert parse(["--tui-mode", "compact"], "/src").error.contains("TUI mode")
+        assert parse(["--thinking", "fast"], "/src").error.contains("thinking")
+        assert parse(["--agent-dir"], "/src").error.contains("--agent-dir")
+        assert parse(["--name", "  "], "/src").error.contains("--name")
+        assert parse(["--provider", "openai"], "/src").error.contains("--model")
+        assert parse(["--max-turns", "0"], "/src").error.contains("--max-turns")
+        assert parse(["--retries", "18446744073709551616"], "/src").error.contains("--retries")
+        assert parse(["--api-key", "--no-session"], "/src").error.contains("--api-key")
+        assert parse(["--print=false"], "/src").error.contains("--print")
+    }
+}
+
+test "picli: effective tool set applies settings, modifiers, wildcards and exclusions" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        let readonly = parse(["--tools", " read,grep, find,ls,read,", "-xt", "g*,*s"], "/src")
+        assert readonly.error == "" && std.text.join(readonly.tools, ",") == "read,find"
+        let all = parse(["-t", "*", "--exclude-tools", "*it,b*sh,write"], "/src")
+        assert std.text.join(all.tools, ",") == "read,grep,find,ls"
+        let mods = parse(["-t", "-bash,+grep,+grep,-edit,+bash"], "/src")
+        assert std.text.join(mods.tools, ",") == "read,write,grep,bash"
+        assert parse(["-nt"], "/src").tools.is_empty()
+        assert parse(["--no-builtin-tools"], "/src").tools.is_empty()
+        assert std.text.join(parse(["-nbt", "-t", "+ls"], "/src").tools, ",") == "ls"
+        assert parse(["--tools", "read,+write"], "/src").error.contains("mixed")
+        assert parse(["--tools", "-b*"], "/src").error.contains("exact")
+        assert parse(["-t", "--print"], "/src").error.contains("-t")
+        assert parse(["--tools", "-p"], "/src").error.contains("--tools")
+        assert parse(["--tools", "-bas"], "/src").error.contains("--tools")
+        std.sys.Fs.make_dir_all("/src/.pi")?
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/settings.json", r#"{"defaultTools":["read","grep"]}"#)?
+        std.sys.write_text("/src/.pi/settings.json", r#"{"defaultTools":["-read","+find"]}"#)?
+        assert std.text.join(parse([], "/src").tools, ",") == "read,grep"
+        let trusted = parse(["-a", "-t", "+ls", "--exclude-tools", "grep"], "/src")
+        assert trusted.error == "" && std.text.join(trusted.tools, ",") == "find,ls"
+    }
+}

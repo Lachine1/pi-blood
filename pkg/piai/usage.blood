@@ -1,0 +1,51 @@
+namespace piai
+
+priv fn unsigned(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn nonnegative(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let .Some(cost) = v.as_f64() else { return .None }
+    if cost.is_finite() && cost >= 0.0 { .Some(cost) } else { .None }
+}
+
+// The OpenRouter charge already includes upstream inference unless the caller
+// brought an upstream key. Never infer per-token prices from partial counters.
+priv fn reported_cost(raw: std.json.Value) -> Option<f64> {
+    let billed = nonnegative(raw, "cost")?
+    let byok = raw.get("is_byok") ?? .Null
+    if !byok.as_bool()? { return .Some(billed) }
+    let .Some(details) = raw.get_view("cost_details") else { return .None }
+    let .Some(total) = details.get_view("upstream_inference_cost") else { return .None }
+    let upstream = if total.is_null() {
+        nonnegative(details, "upstream_inference_prompt_cost")? + nonnegative(details, "upstream_inference_completions_cost")?
+    } else {
+        nonnegative(details, "upstream_inference_cost")?
+    }
+    let value = billed + upstream
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+priv fn chunk_usage(raw: std.json.Value, provider: str) -> str {
+    let prompt = unsigned(raw, "prompt_tokens") ?? 0
+    let details = raw.get("prompt_tokens_details") ?? .Null
+    let read = unsigned(details, "cached_tokens") ?? unsigned(raw, "prompt_cache_hit_tokens") ?? unsigned(raw, "cached_tokens") ?? 0
+    let write = unsigned(details, "cache_write_tokens") ?? 0
+    let input = prompt.saturating_sub(read).saturating_sub(write)
+    let output = unsigned(raw, "completion_tokens") ?? 0
+    let completion = raw.get("completion_tokens_details") ?? .Null
+    let reasoning = unsigned(completion, "reasoning_tokens") ?? 0
+    if reasoning == 0 { reasoning = unsigned(raw, "reasoning_tokens") ?? 0 }
+    // Reasoning was already counted in completion_tokens. Cache writes are
+    // billed separately from hits on compatible providers, not a subset of hits.
+    let total = input.saturating_add(output).saturating_add(read).saturating_add(write)
+    let cost = "\"total\":0"
+    if provider == "openrouter" {
+        if reported_cost(raw) is .Some(value) {
+            cost = "\"total\":${std.json.encode(value)},\"totalFromProvider\":true"
+        }
+    }
+    "{\"input\":$input,\"output\":$output,\"cacheRead\":$read,\"cacheWrite\":$write,\"reasoning\":$reasoning,\"totalTokens\":$total,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,$cost}}"
+}

@@ -1,0 +1,198 @@
+namespace piresponses
+
+priv fn tag(kind: Kind) -> str {
+    match kind { .Text => "text", .Thinking => "thinking", .Tool => "toolcall" }
+}
+
+priv fn slot(blocks: Vec<Block>, index: u64) -> u64 {
+    for i in 0..blocks.len() { if blocks[i].index == index { return i } }
+    blocks.len()
+}
+
+priv fn call_identity(b: Block) -> str { "${b.call_id}|${b.id}" }
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 1024 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if c <= ' ' || c >= 127 || c == '|' { return false }
+    }
+    true
+}
+
+priv fn start(mut s: Stream, move b: Block, emit: str -> ()) -> bool {
+    let i = s.blocks.len()
+    if i >= 256 { return false }
+    for prior in s.blocks {
+        if prior.index == b.index || (!b.id.is_empty() && prior.id == b.id) { return false }
+        if b.kind == .Tool && prior.call_id == b.call_id { return false }
+    }
+    if b.kind == .Tool {
+        if !valid_id(b.id) || !valid_id(b.call_id) || !identifier(b.name) { return false }
+        emit("{\"type\":\"toolcall_start\",\"contentIndex\":$i,\"id\":${piwire.quote(call_identity(b))},\"toolName\":${piwire.quote(b.name)}}")
+    } else { emit("{\"type\":\"${tag(b.kind)}_start\",\"contentIndex\":$i}") }
+    s.blocks.push(b)
+    true
+}
+
+priv fn append_delta(mut b: Block, i: u64, delta: str, emit: str -> ()) {
+    if delta.is_empty() { return }
+    b.value.push(delta)
+    emit("{\"type\":\"${tag(b.kind)}_delta\",\"contentIndex\":$i,\"delta\":${piwire.quote(delta)}}")
+}
+
+priv fn end_text(b: Block, i: u64, emit: str -> ()) {
+    emit("{\"type\":\"${tag(b.kind)}_end\",\"contentIndex\":$i,\"content\":${piwire.quote(b.value)}}")
+}
+
+// Snapshots can supply an unsent suffix, but they cannot contradict already
+// streamed arguments. An arguments.done alone does not close an output item.
+priv fn seal_args(mut b: Block, i: u64, args: str, emit: str -> ()) -> bool {
+    if b.sealed { return b.value == args }
+    if !args.starts_with(b.value) { return false }
+    let n = b.value.len()
+    append_delta(mut b, i, args[n..], emit)
+    b.sealed = true
+    true
+}
+
+priv fn fragment(mut s: Stream, kind: Kind, ty: str, event: std.json.DocNode, emit: str -> ()) -> bool {
+    let index = number(event, "output_index")
+    // Never guess where to route a tool delta. Some compatible endpoints
+    // send just a single text stream, without an added event or index.
+    if index.is_none() && (kind == .Tool || event.get("output_index").is_some() || s.blocks.len() > 1) { return false }
+    let key = index ?? 0
+    let id = field(event, "item_id")
+    let i = slot(s.blocks, key)
+    if i == s.blocks.len() {
+        if kind == .Tool || !start(mut s, Block { kind, index: key, id: id.clone() }, emit) { return false }
+    }
+    let b_id = s.blocks[i].id
+    if s.blocks[i].ended || s.blocks[i].kind != kind { return false }
+    if event.get("item_id").is_some() && (id.is_empty() || (!b_id.is_empty() && b_id != id)) { return false }
+    if kind == .Tool {
+        if event.get("name").is_some() && field(event, "name") != s.blocks[i].name { return false }
+        if event.get("call_id").is_some() && field(event, "call_id") != s.blocks[i].call_id { return false }
+    }
+    if b_id.is_empty() { s.blocks[i].id = id }
+    if ty == "response.reasoning_summary_part.done" {
+        append_delta(mut s.blocks[i], i, "\n\n", emit)
+        return true
+    }
+    let prop = match ty {
+        "response.function_call_arguments.done" => "arguments"
+        "response.output_text.done" => "text"
+        "response.refusal.done" => "refusal"
+        _ => "delta"
+    }
+    let .Some(v) = event.get(prop) else { return false }
+    let .Some(text) = v.as_str() else { return false }
+    if prop == "arguments" { return seal_args(mut s.blocks[i], i, text, emit) }
+    if s.blocks[i].sealed { return false }
+    if prop == "delta" || s.blocks[i].value.is_empty() { append_delta(mut s.blocks[i], i, text, emit) }
+    true
+}
+
+priv fn parts_text(item: std.json.DocNode, key: str, thinking: bool) -> Option<str> {
+    let .Some(parts) = item.get(key) else { return .Some("") }
+    if parts.is_null() { return .Some("") }
+    if !parts.is_array() { return .None }
+    let lines: Vec<str> = []
+    let items = parts.elems()
+    while items.next(parts) is .Some(part) {
+        let prop = if thinking { "text" } else {
+            match field(part, "type") {
+                "output_text" => "text"
+                "refusal" => "refusal"
+                _ => return .None
+            }
+        }
+        lines.push(part.get(prop)?.as_str()?)
+    }
+    .Some(std.text.join(lines, if thinking { "\n\n" } else { "" }))
+}
+
+priv fn text_signature(b: Block) -> str {
+    if b.id.is_empty() { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("v", 1)
+    w.field_str("id", b.id)
+    if message_phase(b.phase) { w.field_str("phase", b.phase) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn close_text(mut b: Block, i: u64, item: std.json.DocNode, emit: str -> ()) -> bool {
+    let thinking = b.kind == .Thinking
+    let text = ""
+    if thinking {
+        let .Some(summary) = parts_text(item, "summary", true) else { return false }
+        text = summary
+        if !b.id.is_empty() && !present(item, "role") { b.signature = item.encode() }
+    } else { b.signature = text_signature(b) }
+    if text.is_empty() {
+        let .Some(content) = parts_text(item, "content", thinking) else { return false }
+        text = content
+    }
+    if !text.is_empty() {
+        // Summary snapshots omit the trailing paragraph separator, and some
+        // providers only send content in the final item rather than deltas.
+        if text.starts_with(b.value) {
+            let n = b.value.len()
+            append_delta(mut b, i, text[n..], emit)
+        } else { b.value = text }
+    }
+    b.ended = true
+    end_text(b, i, emit)
+    true
+}
+
+priv fn matches_call(mut b: Block, item: std.json.DocNode) -> bool {
+    if field(item, "id") != b.id || field(item, "call_id") != b.call_id || field(item, "name") != b.name { return false }
+    if present(item, "namespace") {
+        let scope = field(item, "namespace")
+        if scope.is_empty() || (!b.scope.is_empty() && scope != b.scope) { return false }
+        b.scope = scope
+    }
+    true
+}
+
+priv fn tool_item(mut b: Block, i: u64, item: std.json.DocNode, done: bool, emit: str -> ()) -> bool {
+    if !matches_call(mut b, item) { return false }
+    if item.get("arguments") is .Some(value) {
+        let .Some(args) = value.as_str() else { return false }
+        if done {
+            if !seal_args(mut b, i, args, emit) { return false }
+        } else { append_delta(mut b, i, args, emit) }
+    }
+    b.ended = done
+    true
+}
+
+priv fn output_item(mut s: Stream, index: u64, item: std.json.DocNode, done: bool, emit: str -> ()) -> bool {
+    let kind: Kind = match field(item, "type") {
+        "message" => .Text
+        "reasoning" => .Thinking
+        "function_call" => .Tool
+        _ => return false
+    }
+    if present(item, "role") && (kind != .Text || field(item, "role") != "assistant") { return false }
+    let status = field(item, "status")
+    if item.get("status").is_some() && status != "completed" && status != "incomplete" && !(status == "in_progress" && !done) { return false }
+    let id = field(item, "id")
+    let i = slot(s.blocks, index)
+    if i == s.blocks.len() {
+        let b = Block { kind, index, id: id.clone(), call_id: field(item, "call_id"), name: field(item, "name") }
+        if !start(mut s, move b, emit) { return false }
+    } else if !done || s.blocks[i].ended || s.blocks[i].kind != kind { return false }
+    if !id.is_empty() {
+        if !s.blocks[i].id.is_empty() && s.blocks[i].id != id { return false }
+        s.blocks[i].id = id
+    }
+    if status == "incomplete" { s.blocks[i].incomplete = true }
+    if kind == .Tool { return tool_item(mut s.blocks[i], i, item, done, emit) }
+    let phase = field(item, "phase")
+    if message_phase(phase) { s.blocks[i].phase = phase }
+    !done || close_text(mut s.blocks[i], i, item, emit)
+}

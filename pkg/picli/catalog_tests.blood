@@ -1,0 +1,24 @@
+namespace picli
+
+test "frozen catalogue: API-specific models resolve locally and keep credentials scoped" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/mock")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "openai-dummy")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "anthropic-dummy")
+        let search = parse(["--list-models", "claude-sonnet-4-6"], "/project")
+        assert search.error.is_empty() && !search.models.is_empty()
+        assert search.api_key.is_empty()
+        let claude = parse(["--model", "anthropic/claude-sonnet-4-6"], "/project")
+        assert claude.api == "anthropic-messages" && claude.api_key == "anthropic-dummy"
+        assert claude.base_url == "https://api.anthropic.com"
+        let openai = parse(["--model", "openai/gpt-4.1"], "/project")
+        assert openai.api == "openai-responses" && openai.api_key == "openai-dummy"
+        assert openai.base_url == "https://api.openai.com/v1"
+        let other = parse(["--model", "groq/openai/gpt-oss-120b"], "/project")
+        assert other.error.is_empty() && other.api == "openai-completions"
+        assert other.base_url == "https://api.groq.com/openai/v1" && other.api_key.is_empty()
+        let proxy = parse(["--provider", "openai", "--model", "gpt-4o-mini", "--base-url", "http://127.0.0.1:4000/v1"], "/project")
+        assert proxy.api == "openai-completions" && proxy.base_url == "http://127.0.0.1:4000/v1"
+        assert !piwire.array(proxy.models).contains("-dummy")
+    }
+}

@@ -1,0 +1,155 @@
+// Pi MCP naming.ts and input-schema.ts. Keep the server name alongside its
+// provider-safe spelling: the latter is not reversible, even for short names.
+namespace pimcp
+
+priv struct Tool {
+    raw: str
+    name: str
+    description: str
+    parameters: str
+    enabled: bool
+}
+
+priv struct Listing {
+    tools: Vec<Tool> = []
+    warnings: Vec<str> = []
+}
+
+priv fn sanitize(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_') {
+            std.text.push_char(mut out, c)
+        } else {
+            // JS's non-Unicode /g replacement visits each UTF-16 code unit.
+            out.push(if c > 65535 { "__" } else { "_" })
+        }
+    }
+    out
+}
+
+priv fn provider_name(server: str, raw: str, clean: str, collision: bool) -> str {
+    if clean.len() <= 64 && !collision { return clean.clone() }
+    let hash = std.enc.hex_32(std.crypto.sha256("$server\0$raw"))
+    let end = std.num.min<u64>(55, clean.len())
+    "${clean[..end]}_${hash[..8]}"
+}
+
+priv fn property_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '_' | '.' | '-') { return false }
+    }
+    true
+}
+
+priv fn declarable(schema: std.json.DocNode) -> bool {
+    if schema.is_array() {
+        let items = schema.elems()
+        while items.next(schema) is .Some(item) {
+            if !declarable(item) { return false }
+        }
+    } else if schema.is_object() {
+        let fields = schema.fields()
+        while fields.next(schema) is .Some(field) {
+            let key = field.key_str()
+            if key is "const" | "enum" | "default" | "examples" { continue }
+            let value = field.value
+            if key == "properties" && value.is_object() {
+                let props = value.fields()
+                while props.next(value) is .Some(prop) {
+                    if !property_name(prop.key_str()) || !declarable(prop.value) { return false }
+                }
+            } else if !declarable(value) { return false }
+        }
+    }
+    true
+}
+
+priv fn normalize(schema: std.json.DocNode) -> str fails { Fault } {
+    let fields = schema.fields()
+    let parameters = r#"{"type":"object""#
+    let properties = false
+    while fields.next(schema) is .Some(field) {
+        if field.key_eq("type") {
+            if !field.value.is_null() && field.value.as_str() != .Some("object") {
+                fail problem("tool inputSchema must describe an object")
+            }
+            continue
+        }
+        if field.key_eq("properties") {
+            if !field.value.is_object() { fail problem("tool properties must be an object") }
+            properties = true
+        }
+        parameters.push(",${piwire.quote(field.key_str())}:${field.value.encode()}")
+    }
+    if !properties { parameters.push(r#", "properties":{}"#) }
+    parameters.push("}")
+    parameters
+}
+
+priv fn append_page(mut listing: Listing, server: Server, page: std.json.DocNode) -> str fails { Fault } {
+    let .Some(tools) = page.get("tools") else { fail problem("missing tools/list tools") }
+    if !tools.is_array() { fail problem("invalid tools/list tools") }
+    if listing.tools.len() + tools.len() > 512 { fail problem("server exceeds 512 tools") }
+    let items = tools.elems()
+    while items.next(tools) is .Some(item) {
+        let raw = string_field(item, "name")
+        if raw.is_empty() || raw.len() > 1024 || raw.contains("\0") { fail problem("invalid MCP tool name") }
+        let .Some(schema) = item.get("inputSchema") else { fail problem("missing tool inputSchema") }
+        if !schema.is_object() { fail problem("invalid tool inputSchema") }
+        let name = "${server.prefix}${sanitize(raw)}"
+        let enabled = visible(server, raw)
+        if enabled && !declarable(schema) {
+            enabled = false
+            listing.warnings.push("$name: property name unsupported by direct tools")
+        }
+        let parameters = if enabled { normalize(schema)? } else { "" }
+        let description = string_field(item, "description")
+        listing.tools.push(Tool { raw, name, description, parameters, enabled })
+    }
+    if page.get("nextCursor") is .Some(next) && !next.is_null() {
+        let .Some(cursor) = next.as_str() else { fail problem("invalid tools/list cursor") }
+        return cursor
+    }
+    ""
+}
+
+// Detect collisions over *all* pages before registering either spelling, so
+// the server cannot redirect an old ambiguous name by reordering its tools.
+priv fn assign_names(server: Server, mut tools: Vec<Tool>) fails { Fault } {
+    let bases: Vec<str> = []
+    let duplicates: Vec<str> = []
+    for tool in tools {
+        if bases.contains(tool.name) { duplicates.push(tool.name.clone()) }
+        else { bases.push(tool.name.clone()) }
+    }
+    let names: Vec<str> = []
+    for tool in mut tools {
+        let name = provider_name(server.name, tool.raw, tool.name, duplicates.contains(tool.name))
+        if names.contains(name) { fail problem("duplicate MCP tool name") }
+        names.push(name.clone())
+        tool.name = name
+    }
+}
+
+priv fn enumerate(mut session: Session, server: Server, cancelled: () -> bool) -> Listing needs { std.sys.Clock } fails { Fault } {
+    initialize(mut session, cancelled)?
+    let listing = Listing {}
+    let cursors: Vec<str> = []
+    let params = "{}"
+    for _ in 0..32 {
+        let doc = request(mut session, "tools/list", params, cancelled)?
+        let .Some(page) = doc.root().get("result") else { fail problem("missing tools/list result") }
+        let cursor = append_page(mut listing, server, page)?
+        if cursor.is_empty() {
+            assign_names(server, mut listing.tools)?
+            return listing
+        }
+        if cursors.contains(cursor) { fail problem("duplicate tools/list cursor") }
+        params = "{\"cursor\":${piwire.quote(cursor)}}"
+        cursors.push(cursor)
+    }
+    fail problem("tools/list exceeds 32 pages")
+}

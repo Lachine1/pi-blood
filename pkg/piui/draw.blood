@@ -1,0 +1,145 @@
+namespace piui
+
+priv fn positioned(row: u64, column: u64) -> str { "\x1b[${row + 1};${column + 1}H" }
+
+priv fn fullscreen_diff(old: Viewport, next: Frame, invalidate: bool) -> str {
+    let out = if invalidate { "\x1b[H\x1b[2J" } else { "" }
+    for i in 0..next.rows.len() {
+        if invalidate || i >= old.frame.len() || old.frame[i] != next.rows[i] {
+            let spacer = next.rows[i].is_empty() || next.rows[i] == " "
+            if invalidate && spacer { continue }
+            out.push(positioned(i, 0))
+            if !invalidate { out.push("\x1b[2K") }
+            if !spacer { out.push(next.rows[i]) }
+        }
+    }
+    if !out.is_empty() || old.cursor_row != next.cursor_row || old.cursor_column != next.cursor_column {
+        out.push(positioned(next.cursor_row, next.cursor_column))
+    }
+    out
+}
+
+priv fn move_line(mut out: str, from: u64, to: u64) {
+    out.push("\r")
+    if from > to { out.push("\x1b[${from - to}A") }
+    if to > from { out.push("\x1b[${to - from}B") }
+}
+
+// A resize moves the hardware cursor *before* the application can redraw.
+// `hidden` counts whole old rows that must be left to shell history, including
+// a row that straddles the edge. `up` is relative to the actual insertion point.
+@derive(Copy)
+priv struct Origin {
+    up: u64 = 0
+    hidden: u64 = 0
+    rebased: bool = false
+    measured: bool = false
+}
+
+priv fn regular_origin(v: Viewport, cols: u64, height: u64, resized: bool) -> Origin {
+    let result = Origin { up: std.num.min(v.cursor_row, height - 1) }
+    if !resized { return result }
+    if v.buffer == .Exclusive { return Origin { rebased: true } }
+    let .Some(physical_y) = v.measured_y else { return result }
+    // Some emulators treat EL-cleared blank rows as full width once they
+    // scroll, but not before. A shared reflowing buffer therefore *writes*
+    // every owned row to the right margin, including spacers. Physical span
+    // is now explicit rather than dependent on a terminal's erase attributes.
+    let span = (v.width + cols - 1) / cols
+    let projected = v.cursor_row * span + v.cursor_column / cols
+    let above = std.num.min(physical_y, height - 1)
+    while projected > above && result.hidden < v.cursor_row {
+        projected = sub(projected, span)
+        result.hidden += 1
+    }
+    result.up = std.num.min(projected, above)
+    result.measured = true
+    result
+}
+
+// Only a verified empty standalone main pane can reprint its entire document
+// on resize. In a shell use relative motion; never clear preceding rows. CRLF
+// commits new output past the bottom to the terminal's own scrollback.
+priv fn regular_diff(old: Viewport, next: Frame, origin: Origin, invalidate: bool, width: u64, height: u64) -> str {
+    let out = ""
+    let live = std.num.min(old.frame.len(), height)
+    let current = origin.up
+    if origin.rebased {
+        out.push("\x1b[2J\x1b[H\x1b[3J")
+        live = 0
+    } else if origin.measured {
+        // tmux treats ED from (0,0) as a screen clear, committing the old
+        // editor to scrollback. Use EL per row, then ED only *below* the frame.
+        live = 0
+    }
+    let total = std.num.max(next.rows.len(), live)
+    let fill = repeated(" ", width)
+    for i in 0..total {
+        if !invalidate && i < live && i < next.rows.len() && old.frame[i] == next.rows[i] { continue }
+        if i == 0 || (!invalidate && i < live) { move_line(mut out, current, i) }
+        else {
+            if current + 1 < i { move_line(mut out, current, i - 1) }
+            out.push("\r\n")
+        }
+        current = i
+        out.push("\x1b[2K")
+        if i < next.rows.len() && (old.buffer == .Reflow || !next.rows[i].is_empty()) {
+            let line = next.rows[i]
+            out.push(line)
+            // Pi's main-screen Text/Markdown/editor components pad content to
+            // width. Only expand dirty lines, not the retained transcript.
+            if old.buffer != .Shared {
+                let used = std.num.min(width, cells(clean(line)))
+                out.push(fill[used..])
+            }
+        }
+    }
+    if origin.measured && old.measured_y is .Some(y) && sub(y, origin.up) + next.rows.len() < height {
+        out.push("\r\x1b[1B\x1b[J\x1b[1A")
+    }
+    if !out.is_empty() || current != next.cursor_row || old.cursor_column != next.cursor_column {
+        move_line(mut out, current, next.cursor_row)
+        if next.cursor_column > 0 { out.push("\x1b[${next.cursor_column}C") }
+    }
+    out
+}
+
+/// Return the minimum dirty rows for the selected presentation. Physical cursor
+/// positioning is retained even though the visible cursor is an inverse cell.
+pub fn draw(mut s: Screen, width: u64, height: u64) -> str {
+    if s.closed || width == 0 || height == 0 { return "" }
+    // PTY dimensions come from the host. Do not allocate on unchecked counts.
+    let cols = std.num.min(width, 4096)
+    let rows = std.num.min(height, 1024)
+    let initial = s.viewport.frame.is_empty()
+    let invalidate = initial || s.viewport.width != cols || s.viewport.height != rows
+    let input = dock(mut s, cols, rows)
+    let room = sub(rows, input.rows.len())
+    let resized = invalidate && !initial
+    let origin = if s.fullscreen { Origin {} } else { regular_origin(s.viewport, cols, rows, resized) }
+    let document = history_rows(mut s, cols, room, resized, origin)
+    let cursor_row = document.len() + input.cursor_row
+    let cursor_column = input.cursor_column
+    for line in move input.rows { document.push(line) }
+    let next = Frame { rows: document, cursor_row, cursor_column }
+    let out = ""
+    if initial {
+        out.push("\x1b[?2004h\x1b[0m")
+        out.push(if s.layout.hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" })
+    }
+    if s.fullscreen { out.push(fullscreen_diff(s.viewport, next, invalidate)) }
+    else { out.push(regular_diff(s.viewport, next, origin, invalidate, cols, rows)) }
+    s.viewport.measuring = false
+    s.viewport.measured_y = .None
+    let skip = sub(next.rows.len(), rows)
+    s.viewport.frame = if skip > 0 { next.rows.slice(skip, next.rows.len()) } else { next.rows }
+    s.viewport.cursor_column = cursor_column
+    s.viewport.cursor_row = sub(cursor_row, skip)
+    s.viewport.width = cols
+    s.viewport.height = rows
+    if s.busy { s.viewport.spinner = (s.viewport.spinner + 1) % SPIN.len() }
+    // Commit content and cursor together on terminals supporting synchronized
+    // output. Do not wake the terminal at all for an unchanged frame.
+    if out.is_empty() { return "" }
+    "\x1b[?2026h$out\x1b[?2026l"
+}

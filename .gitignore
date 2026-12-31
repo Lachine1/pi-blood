@@ -1,0 +1,8 @@
+/out/
+/.blood/
+/.cache/
+node_modules/
+__pycache__/
+*.pyc
+*.o
+.env

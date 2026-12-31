@@ -1,0 +1,92 @@
+namespace piext
+
+// One bounded JSON line in flight. Arguments travel as an opaque string: even
+// a malformed call cannot inject a second request into the control stream.
+@derive(std.Json)
+priv struct Request {
+    op: str
+    seq: u64 = 0
+    paths: Vec<str> = []
+    id: str = ""
+    name: str = ""
+    args: str = ""
+}
+
+@derive(std.Json)
+priv struct Reply {
+    seq: u64
+    kind: str
+    text: str = ""
+    schemas: Vec<std.json.Value> = []
+    commands: Vec<str> = []
+    notices: Vec<str> = []
+    content: Option<Vec<std.json.Value>> = .None
+    details: Option<std.json.Value> = .None
+    is_error: bool = false
+}
+
+priv const FRAME_LIMIT: u64 = 1_048_576
+priv const POLL_NS: u64 = 20_000_000
+
+priv fn fatal(message: str) -> Reply {
+    Reply { seq: 0, kind: "fatal", text: "Extension host: $message" }
+}
+
+priv fn valid_reply(op: str, kind: str) -> bool {
+    if kind == "error" { return true }
+    match op {
+        "open" => kind == "ready"
+        "before" => kind is "allow" | "block"
+        "run" => kind == "tool"
+        "command" => kind == "command"
+        _ => false
+    }
+}
+
+// The deadline covers both directions. A wedged extension cannot leave us
+// blocked in write_all, and a slow trickle of bytes never resets the budget.
+priv fn exchange(mut child: std.sys.IoChild, req: Request, cancelled: () -> bool) -> Reply needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let timeout: u64 = if req.op == "run" { 30_000_000_000 } else { 5_000_000_000 }
+    let frame = std.json.encode(req)
+    frame.push("\n")
+    if frame.len() > FRAME_LIMIT { return Reply { seq: req.seq, kind: "error", text: "Extension request exceeds frame limit" } }
+    let bytes: [u8] = frame
+    let at: u64 = 0
+    let reply = std.bytes.Bytes.new()
+    loop {
+        if cancelled() { return fatal("operation aborted") }
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= timeout { return fatal("${req.op} timed out") }
+        if at < bytes.len() {
+            let n = child.write_some(bytes[at..]) catch {
+                e => {
+                    if !(e.kind is .WouldBlock) { return fatal("write failed: $e") }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    continue
+                }
+            }
+            if n == 0 { return fatal("closed input pipe") }
+            at += n
+            continue
+        }
+        let from = reply.len()
+        let n = child.read_stdout_within(mut reply, std.num.min(POLL_NS, timeout - elapsed)) catch {
+            e => {
+                if e.kind is .TimedOut | .WouldBlock { continue }
+                return fatal("read failed: $e")
+            }
+        }
+        if n == 0 { return fatal("closed without replying (requires Node with --experimental-strip-types)") }
+        if reply.len() > FRAME_LIMIT { return fatal("reply exceeds frame limit") }
+        let lf = std.bytes.find_byte(reply, from, reply.len(), '\n')
+        if lf == reply.len() { continue }
+        if lf + 1 != reply.len() { return fatal("unexpected trailing data") }
+        let out = std.json.decode_bytes<Reply>(reply) catch {
+            std.json.Bad { .. } => return fatal("invalid reply")
+        }
+        if out.seq != req.seq || !valid_reply(req.op, out.kind) { return fatal("unexpected reply") }
+        if out.kind == "error" && out.text.is_empty() { return fatal("empty diagnostic") }
+        return out
+    }
+}

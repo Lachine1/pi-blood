@@ -1,0 +1,432 @@
+namespace piui
+
+priv struct Input {
+    pending: str = ""
+    pending_ms: u64 = 0
+    pasting: bool = false
+    pasted: str = ""
+    after_cr: bool = false
+    armed: Key = .Ignore
+    armed_ms: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Key {
+    Ignore, Up, Down, Left, Right, Home, End, WordLeft, WordRight,
+    PageUp, PageDown, EditorUp, EditorDown, Top, Bottom, WheelUp, WheelDown,
+    Backspace, Delete, DeleteWord, BackWord, KillStart, KillEnd, Undo, Yank,
+    Enter, Follow, Newline, Tab, Escape, Clear, Eof, Tools, Thinking, Model, CycleModel, CycleThinking,
+    Text(u32)
+}
+
+priv fn control(b: u8) -> Key {
+    match b {
+        1 => .Home
+        2 => .Left
+        3 => .Clear
+        4 => .Eof
+        5 => .End
+        6 => .Right
+        8 | 127 => .Backspace
+        9 => .Tab
+        10 => .Newline
+        11 => .KillEnd
+        12 => .Model
+        13 => .Enter
+        15 => .Tools
+        16 => .CycleModel
+        17 => .Follow
+        20 => .Thinking
+        21 => .KillStart
+        23 => .BackWord
+        25 => .Yank
+        27 => .Escape
+        31 => .Undo
+        _ => .Ignore
+    }
+}
+
+priv fn extended(code: u64, mods: u64) -> Key {
+    if code == 13 || code == 57414 {
+        if mods == 2 { return .Newline }
+        if mods == 3 { return .Follow }
+        if mods == 1 { return .Enter }
+    }
+    if code == 9 && mods == 2 { return .CycleThinking }
+    if (code == 127 || code == 8) && mods == 3 { return .BackWord }
+    if (code == 127 || code == 8) && mods == 2 { return .Backspace }
+    if mods == 3 {
+        if code == 98 { return .WordLeft }
+        if code == 102 { return .WordRight }
+        if code == 100 { return .DeleteWord }
+    }
+    if mods == 5 {
+        if code == 45 || code == 95 { return .Undo }
+        if code >= 97 && code <= 122 { return control((code - 96).to_u8()) }
+        if code >= 65 && code <= 90 { return control((code - 64).to_u8()) }
+    }
+    if mods == 1 && (code < 32 || code == 127) { return control(code.to_u8()) }
+    // Extended keyboards may encode text rather than sending literal UTF-8.
+    // Do not insert Kitty's private-use function keys or C0/C1 controls.
+    if (mods == 1 || mods == 2) && code >= 32 && code <= 0x10ffff &&
+        !(code >= 127 && code <= 159) && !(code >= 0xe000 && code <= 0xf8ff) {
+        if mods == 2 && code >= 97 && code <= 122 { return .Text((code - 32).to_u32()) }
+        return .Text(code.to_u32())
+    }
+    .Ignore
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+// CSI-u/Kitty, xterm modifyOtherKeys, SS3 and legacy escape sequences.
+// Extended key-up events are never actions. Only editing and movement repeat.
+priv fn sequence(seq: str) -> Key {
+    match seq {
+        "\x1b\r" | "\x1b\n" => return .Follow
+        "\x1bb" | "\x1b[1;3D" | "\x1b[1;5D" => return .WordLeft
+        "\x1bf" | "\x1b[1;3C" | "\x1b[1;5C" => return .WordRight
+        "\x1bd" | "\x1b[3;3~" => return .DeleteWord
+        "\x1b\x7f" | "\x1b\x08" => return .BackWord
+        "\x1b[A" | "\x1bOA" => return .Up
+        "\x1b[B" | "\x1bOB" => return .Down
+        "\x1b[C" | "\x1bOC" => return .Right
+        "\x1b[D" | "\x1bOD" => return .Left
+        "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~" => return .Home
+        "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~" => return .End
+        "\x1b[3~" | "\x1b[3;2~" => return .Delete
+        "\x1b[5~" | "\x1b[1;5A" | "\x1b[1;6A" => return .PageUp
+        "\x1b[6~" | "\x1b[1;5B" | "\x1b[1;6B" => return .PageDown
+        "\x1b[5;5~" => return .EditorUp
+        "\x1b[6;5~" => return .EditorDown
+        "\x1b[1;5H" | "\x1b[1;5~" => return .Top
+        "\x1b[1;5F" | "\x1b[4;5~" => return .Bottom
+        "\x1b[Z" => return .CycleThinking
+        "\x1b[13;2~" => return .Newline
+        "\x1b[13;3~" => return .Follow
+        _ => {}
+    }
+    if seq.starts_with("\x1b[<64;") && seq.ends_with("M") { return .WheelUp }
+    if seq.starts_with("\x1b[<65;") && seq.ends_with("M") { return .WheelDown }
+    if !seq.starts_with("\x1b[") || seq.len() < 4 { return .Ignore }
+    let raw = seq[2..seq.len() - 1].clone()
+    let params = raw.split(";")
+    if seq.ends_with("~") && params.len() == 3 && params[0] == "27" {
+        return extended(number(params[2]), number(params[1]))
+    }
+    if !seq.ends_with("u") || params.is_empty() { return .Ignore }
+    let mods: u64 = 1
+    let held = false
+    if params.len() > 1 {
+        let event = params[1].split(":")
+        if event.len() > 1 {
+            if event[1] == "3" { return .Ignore }
+            held = event[1] == "2"
+        }
+        if !event.is_empty() && !event[0].is_empty() { mods = number(event[0]) }
+    }
+    let code = params[0].split(":")
+    if code.is_empty() { return .Ignore }
+    if mods > 64 { mods = (mods - 1) % 64 + 1 }
+    let scalar_code = number(code[0])
+    if mods == 2 && code.len() > 1 && number(code[1]) > 0 { scalar_code = number(code[1]) }
+    let key = extended(scalar_code, mods)
+    if held && !(key is .Backspace | .Delete | .Left | .Right | .Text(_)) { return .Ignore }
+    key
+}
+
+priv fn scroll(mut viewport: Viewport, key: Key) {
+    let bottom = sub(viewport.content_height, viewport.page_height)
+    let top = viewport.top ?? bottom
+    let stride = if key is .WheelUp | .WheelDown { 3 } else { viewport.page_height }
+    match key {
+        .PageUp | .WheelUp => top = sub(top, stride)
+        .PageDown | .WheelDown => top += stride
+        .Top => top = 0
+        _ => top = bottom
+    }
+    viewport.top = if top >= bottom { .None } else { .Some(top) }
+}
+
+priv fn menu_input(mut editor: Editor, key: Key) -> bool {
+    let count = editor.menu.len()
+    if count == 0 { return false }
+    match key {
+        .Up => editor.selected = (editor.selected + count - 1) % count
+        .Down => editor.selected = (editor.selected + 1) % count
+        .PageUp => editor.selected = sub(editor.selected, 5)
+        .PageDown => editor.selected = std.num.min(editor.selected + 5, count - 1)
+        .Tab => complete(mut editor)
+        .Escape => editor.menu.clear()
+        _ => return false
+    }
+    true
+}
+
+priv fn edit_key(mut editor: Editor, key: Key, width: u64, height: u64) {
+    let at = editor.doc.cursor
+    if !(key is .Up | .Down | .PageUp | .PageDown | .EditorUp | .EditorDown) {
+        editor.preferred = .None
+    }
+    editor.menu.clear()
+    match key {
+        .Home => editor.doc.cursor = line_home(editor.doc)
+        .End => editor.doc.cursor = line_end(editor.doc)
+        .Left => editor.doc.cursor = left(editor.doc, at)
+        .Right => editor.doc.cursor = right(editor.doc, at)
+        .WordLeft => editor.doc.cursor = word_left(editor.doc)
+        .WordRight => editor.doc.cursor = word_right(editor.doc)
+        .Up | .Down => vertical(mut editor, key == .Up, width, 1)
+        .PageUp | .PageDown | .EditorUp | .EditorDown => {
+            vertical(mut editor, key is .EditorUp | .PageUp, width, std.num.max(1, height / 3))
+        }
+        .Backspace | .BackWord | .KillStart => {
+            let start = match key {
+                .Backspace => left(editor.doc, at)
+                .BackWord => word_left(editor.doc)
+                _ => line_home(editor.doc)
+            }
+            if start == at && at > 0 { start = at - 1 }
+            erase(mut editor, start, at, key != .Backspace)
+        }
+        .Delete | .Eof | .DeleteWord | .KillEnd => {
+            let end = match key {
+                .KillEnd => line_end(editor.doc)
+                .DeleteWord => word_right(editor.doc)
+                _ => right(editor.doc, at)
+            }
+            if end == at && at < editor.doc.text.len() { end = at + 1 }
+            erase(mut editor, at, end, key is .KillEnd | .DeleteWord)
+        }
+        .Yank => {
+            let text = editor.killed.clone()
+            insert(mut editor, text, false)
+        }
+        .Undo => {
+            if (try editor.undo.pop()).ok() is .Some(doc) {
+                editor.doc = doc
+                editor.browsing = 0
+                editor.draft = Document {}
+            }
+        }
+        .Newline => insert(mut editor, "\n", false)
+        .Tab => {
+            suggestions(mut editor)
+            if editor.menu.len() == 1 { complete(mut editor) }
+        }
+        _ => {}
+    }
+}
+
+priv fn dispatch(mut s: Screen, key: Key, now_ms: u64, mut actions: Vec<str>) {
+    if key == .Ignore { return }
+    if key is .Text(cp) {
+        if std.text.Char.check(cp) is .Some(ch) && !forbidden(cp) {
+            let text = ""
+            text.push_char(ch)
+            insert(mut s.editor, text, true)
+            s.input.armed = .Ignore
+        }
+        return
+    }
+    // A backwards clock disarms the previous press without unsigned underflow.
+    let twice = s.input.armed == key && now_ms >= s.input.armed_ms && now_ms - s.input.armed_ms < 500
+    s.input.armed = .Ignore
+    s.input.armed_ms = now_ms
+    s.editor.typing = false
+    if menu_input(mut s.editor, key) { return }
+    if s.fullscreen && (key is .PageUp | .PageDown | .Top | .Bottom | .WheelUp | .WheelDown) {
+        scroll(mut s.viewport, key)
+        return
+    }
+    match key {
+        .Escape => {
+            if s.busy {
+                if !s.aborting {
+                    restore_queue(mut s, mut actions)
+                    actions.push("abort")
+                    s.aborting = true
+                }
+            } else if s.editor.doc.text.trim().starts_with("!") { reset_editor(mut s.editor) }
+            else if s.editor.doc.text.trim().is_empty() {
+                if twice { actions.push("command:/tree") }
+                else { s.input.armed = .Escape }
+            }
+        }
+        .Clear => {
+            reset_editor(mut s.editor)
+            if twice { actions.push("exit") }
+            else { s.input.armed = .Clear }
+        }
+        .Eof if s.editor.doc.text.is_empty() => actions.push("exit")
+        .Enter | .Follow => submit(mut s, key == .Follow, mut actions)
+        .Tools => {
+            s.expanded = !s.expanded
+            status_message(mut s, if s.expanded { "Tool output: expanded" } else { "Tool output: collapsed" })
+        }
+        .Thinking => {
+            s.hide_thinking = !s.hide_thinking
+            status_message(mut s, if s.hide_thinking { "Thinking blocks: hidden" } else { "Thinking blocks: visible" })
+        }
+        .Model => actions.push("command:/model")
+        .CycleModel => actions.push("command:/cycle-model")
+        .CycleThinking => {
+            let level = match s.thinking {
+                "minimal" => "low"
+                "low" => "medium"
+                "medium" => "high"
+                "high" | "xhigh" | "max" => "off"
+                _ => "minimal"
+            }
+            actions.push("command:/thinking $level")
+        }
+        _ => edit_key(mut s.editor, key, wrap_width(s.viewport.width, s.layout.editor_padding), s.viewport.height)
+    }
+}
+
+priv const PASTE_START: str = "\x1b[200~"
+priv const PASTE_END: str = "\x1b[201~"
+
+// Retain only a possible suffix of a delimiter, not the full paste on every read.
+priv fn consume_paste(mut s: Screen, data: str, pos: u64) -> u64 {
+    let end = data.find_from(PASTE_END, pos) ?? data.len()
+    if end == data.len() {
+        let tail = std.num.max(pos, sub(end, PASTE_END.len() - 1))
+        while tail < end {
+            if data.byte(tail) == 27 && PASTE_END.starts_with(data[tail..]) { break }
+            tail += 1
+        }
+        s.input.pasted.push(data[pos..tail])
+        s.input.pending = data[tail..].clone()
+        return end
+    }
+    s.input.pasted.push(data[pos..end])
+    paste(mut s.editor, s.input.pasted)
+    s.input.pasted = ""
+    s.input.pasting = false
+    end + PASTE_END.len()
+}
+
+// Keep unread bytes outside Screen. Applying a slash command may replace the
+// editor, so decoding ahead would bind Up, Yank and Enter to the wrong session.
+pub struct Burst {
+    priv data: str
+    priv cursor: u64 = 0
+    priv first_ms: u64
+    priv now_ms: u64
+}
+
+/// Own one transport read. An empty read flushes a lone ESC after its timeout,
+/// timed at the original arrival. A split paste remains open across timeouts.
+pub fn begin_burst(mut s: Screen, bytes: str, now_ms: u64) -> Burst {
+    let first_ms = if s.input.pending.is_empty() { now_ms } else { s.input.pending_ms }
+    let data = ""
+    if !bytes.is_empty() && !s.closed {
+        data = std.mem.take(mut s.input.pending)
+        data.push(bytes)
+    }
+    Burst { data, first_ms, now_ms }
+}
+
+/// The application must apply this action and publish its events before
+/// asking for another. None means the read is exhausted or needs more bytes.
+pub fn next_action(mut s: Screen, mut burst: Burst) -> Option<str> {
+    let actions = decode_burst(mut s, mut burst, true)
+    (try actions.pop()).ok()
+}
+
+/// Untimed compatibility entry point. Consecutive presses count as immediate.
+pub fn feed(mut s: Screen, bytes: str) -> Vec<str> {
+    feed_at(mut s, bytes, 0)
+}
+
+/// Batch decoder for callers that do not change sessions between actions.
+pub fn feed_at(mut s: Screen, bytes: str, now_ms: u64) -> Vec<str> {
+    let burst = begin_burst(mut s, bytes, now_ms)
+    decode_burst(mut s, mut burst, false)
+}
+
+// CSI row;col R is an answer to DSR, not editor text or an action. It may
+// arrive split across reads, or between two keystrokes in the same read.
+priv fn cursor_report(mut viewport: Viewport, seq: str) {
+    if !viewport.measuring || seq.len() < 6 || seq.len() > 16 { return }
+    let fields = seq[2..seq.len() - 1].clone().split(";")
+    if fields.len() != 2 { return }
+    let row = std.num.parse_u64(fields[0]) ?? 0
+    let col = std.num.parse_u64(fields[1]) ?? 0
+    if row < 1 || row > 1024 || col < 1 || col > 4096 { return }
+    viewport.measured_y = .Some(row - 1)
+    viewport.measuring = false
+}
+
+priv fn decode_burst(mut s: Screen, mut burst: Burst, single: bool) -> Vec<str> {
+    let actions: Vec<str> = []
+    if s.closed { return actions }
+    let first_ms = burst.first_ms
+    let now_ms = burst.now_ms
+    let data: view str = burst.data
+    if data.is_empty() {
+        if !s.input.pasting && s.input.pending == "\x1b" {
+            s.input.pending = ""
+            dispatch(mut s, .Escape, first_ms, mut actions)
+        }
+        return actions
+    }
+    let pos = burst.cursor
+    while pos < data.len() {
+        if !actions.is_empty() && (single || actions[actions.len() - 1] == "exit") { break }
+        if s.input.pasting {
+            pos = consume_paste(mut s, data, pos)
+            continue
+        }
+        let b = data.byte(pos)
+        let cr = s.input.after_cr
+        s.input.after_cr = false
+        if b == 27 || c1(data, pos) {
+            let key_ms = if pos == 0 { first_ms } else { now_ms }
+            if b == 27 && pos + 1 < data.len() && data.byte(pos + 1) == 27 {
+                dispatch(mut s, .Escape, key_ms, mut actions)
+                pos += 1
+                continue
+            }
+            let end = escape_end(data, pos)
+            if end == 0 {
+                s.input.pending = data[pos..].clone()
+                s.input.pending_ms = key_ms
+                pos = data.len()
+                break
+            }
+            let seq = data[pos..end]
+            if seq == "\x1b[I" || seq == "\x1b[O" {
+                s.input.armed = .Ignore
+                s.editor.typing = false
+                s.editor.menu.clear()
+            } else if seq.starts_with("\x1b[") && seq.ends_with("R") {
+                cursor_report(mut s.viewport, seq)
+                s.input.after_cr = cr
+            } else if seq == PASTE_START {
+                s.input.pasting = true
+                s.input.armed = .Ignore
+                s.editor.menu.clear()
+            } else {
+                dispatch(mut s, sequence(seq), key_ms, mut actions)
+            }
+            pos = end
+        } else if b < 32 || b == 127 {
+            if !(cr && b == '\n') { dispatch(mut s, control(b), now_ms, mut actions) }
+            s.input.after_cr = b == '\r'
+            pos += 1
+        } else {
+            let start = pos
+            while pos < data.len() {
+                let ch = data.byte(pos)
+                if ch < 32 || ch == 127 || c1(data, pos) { break }
+                pos = scalar(data, pos).1
+            }
+            let printable = clean(data[start..pos])
+            insert(mut s.editor, printable, true)
+            s.input.armed = .Ignore
+        }
+    }
+    burst.cursor = pos
+    actions
+}

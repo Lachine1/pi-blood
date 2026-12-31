@@ -1,0 +1,226 @@
+// Text indices are UTF-8 byte offsets. Navigation, wrapping and painting all use
+// the same grapheme boundaries and physical cell counts, not string lengths.
+namespace piui
+
+priv fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn repeated(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(ch) }
+    out
+}
+
+priv fn in_table(cp: u32, pairs: [u32]) -> bool {
+    let lo: u64 = 0
+    let hi = pairs.len() / 2
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if cp < pairs[m * 2] { hi = m }
+        else if cp > pairs[m * 2 + 1] { lo = m + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn mark(cp: u32) -> bool { cp >= 0x300 && in_table(cp, MARKS) }
+priv fn wide(cp: u32) -> bool { cp >= 0x1100 && in_table(cp, WIDE) }
+priv fn regional(cp: u32) -> bool { cp >= 0x1f1e6 && cp <= 0x1f1ff }
+
+priv fn scalar(text: str, at: u64) -> (u32, u64) {
+    if text.byte(at) < 128 { return (text.byte(at).to_u32(), at + 1) }
+    let decoded = std.text.decode_char(text, at)
+    let cp: u32 = decoded.c
+    (cp, at + decoded.len)
+}
+
+// Common extended grapheme rules: marks, modifiers, emoji/tag sequences,
+// flag pairs, variation selectors and Hangul jamo. No host locale required.
+priv fn next_cell(text: str, at: u64) -> (u64, u64) {
+    if at >= text.len() { return (text.len(), 0) }
+    let (first, pos) = scalar(text, at)
+    if first < 32 { return (pos, 0) }
+    let width: u64 = if wide(first) { 2 } else if mark(first) || first == 0x200b { 0 } else { 1 }
+    let join = false
+    let pair = regional(first)
+    let jamo = first >= 0x1100 && first <= 0x115f
+    while pos < text.len() && text.byte(pos) >= 128 {
+        let (cp, end) = scalar(text, pos)
+        if cp == 0x200d { join = true }
+        else if cp == 0xfe0f || cp == 0x20e3 { width = 2 }
+        else if mark(cp) {}
+        else if pair && regional(cp) { pair = false }
+        else if join && cp >= 0x2300 {
+            join = false
+            if wide(cp) { width = 2 }
+        } else if !(jamo && cp >= 0x1160 && cp <= 0x11ff) { break }
+        pos = end
+    }
+    (pos, width)
+}
+
+priv fn previous_cell(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if text.byte(at - 1) < 128 { return at - 1 }
+    // Scan only the non-ASCII run and its possible combining mark base.
+    let pos = at
+    while pos > 0 && text.byte(pos - 1) >= 128 { pos -= 1 }
+    if pos > 0 { pos -= 1 }
+    while pos < at {
+        let end = next_cell(text, pos).0
+        if end >= at { break }
+        pos = end
+    }
+    pos
+}
+
+priv fn cells(text: str) -> u64 {
+    let width: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let (end, size) = next_cell(text, i)
+        width += size
+        i = end
+    }
+    width
+}
+
+priv fn column_index(text: str, start: u64, end: u64, column: u64) -> u64 {
+    let i = start
+    let width: u64 = 0
+    while i < end {
+        let (next, size) = next_cell(text, i)
+        if width + size > column { break }
+        width += size
+        i = next
+    }
+    i
+}
+
+priv fn clip(text: str, width: u64) -> str {
+    let end = column_index(text, 0, text.len(), width)
+    text[..end].clone()
+}
+
+priv fn ellipsis(text: str, width: u64) -> str {
+    if cells(text) <= width { return text.clone() }
+    let end = sub(width, 3)
+    let head = clip(text, end)
+    let dots = repeated(".", width - end)
+    "$head$dots"
+}
+
+@derive(Copy)
+priv struct Row {
+    start: u64
+    end: u64
+    width: u64
+}
+
+priv fn wrap(text: str, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let used: u64 = 0
+    let last_gap: u64 = 0
+    let gap_width: u64 = 0
+    while pos < text.len() {
+        let byte = text.byte(pos)
+        if byte == '\n' {
+            rows.push(Row { start, end: pos, width: used })
+            pos += 1
+            start = pos
+            used = 0
+            continue
+        }
+        let (next, size) = next_cell(text, pos)
+        if used + size > width && pos > start {
+            if last_gap > start && used - gap_width + size <= width {
+                pos = last_gap
+                used = gap_width
+            }
+            rows.push(Row { start, end: pos, width: used })
+            start = pos
+            used = 0
+            continue
+        }
+        used += size
+        pos = next
+        if byte == ' ' && pos < text.len() && text.byte(pos) != ' ' {
+            last_gap = pos
+            gap_width = used
+        }
+    }
+    rows.push(Row { start, end: pos, width: used })
+    rows
+}
+
+// Transcript wrapping drops word separators at a soft break. An editor cannot
+// do that: its visual rows must cover every source byte for cursor movement.
+// Treat common East Asian scripts as individual break opportunities, just as
+// Pi does, but keep variation sequences and joined emoji in one cell cluster.
+priv fn ideographic(text: str, i: u64) -> bool {
+    if text.byte(i) < 128 { return false }
+    let c = scalar(text, i).0
+    (c >= 0x2e80 && c <= 0x318f) || (c >= 0x31a0 && c <= 0x31ff) ||
+        (c >= 0x3400 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) ||
+        (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x323af)
+}
+
+priv fn prose_rows(text: str, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let last: u64 = 0
+    let used: u64 = 0
+    while pos < text.len() {
+        if text.byte(pos) == '\n' {
+            rows.push(Row { start, end: last, width: used })
+            pos += 1
+            start = pos
+            last = pos
+            used = 0
+            continue
+        }
+        // Leave spaces pending until the next word fits. Never rewind the
+        // scanner across a long path, even if it spans hundreds of rows.
+        if text.byte(pos) == ' ' { pos += 1; continue }
+        let word = pos
+        let length: u64 = 0
+        while pos < text.len() && text.byte(pos) != ' ' && text.byte(pos) != '\n' {
+            let standalone = ideographic(text, pos)
+            if standalone && pos > word { break }
+            let (end, n) = next_cell(text, pos)
+            pos = end
+            length += n
+            if standalone { break }
+        }
+        let gap = word - last
+        if used + gap + length > width && (used > 0 || gap > 0) {
+            if used > 0 { rows.push(Row { start, end: last, width: used }) }
+            start = word
+            used = 0
+        } else { used += gap }
+        if length > width {
+            let i = word
+            while i < pos {
+                let (end, n) = next_cell(text, i)
+                if used > 0 && used + n > width {
+                    rows.push(Row { start, end: i, width: used })
+                    start = i
+                    used = 0
+                }
+                used += n
+                i = end
+            }
+        } else { used += length }
+        last = pos
+    }
+    rows.push(Row { start, end: last, width: used })
+    rows
+}
+
+priv fn row_at(rows: Vec<Row>, cursor: u64) -> u64 {
+    let index: u64 = 0
+    while index + 1 < rows.len() && rows[index + 1].start <= cursor { index += 1 }
+    index
+}

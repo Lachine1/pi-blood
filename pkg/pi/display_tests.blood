@@ -1,0 +1,51 @@
+namespace pi
+
+test "a clean standalone pane is different from a shell even at row zero" {
+    let id = "%9"
+    let tty = "/dev/pts/5"
+    let row = "%9|105|0|0|0|0|on|csi-u|$tty"
+    let pane = pane_info(row, id, 105, tty)
+    assert pane.reflows && pane.exclusive && pane.warning.is_empty()
+    assert !pane_info(row, id, 106, tty).exclusive
+    assert !pane_info(row, "%8", 105, tty).exclusive
+    assert !pane_info(row, id, 105, "/dev/pts/4").exclusive
+    for state in ["1|0|0|0", "0|1|0|0", "0|0|1|0", "0|0|0|1", "0|0||0"] {
+        let p = pane_info("%9|105|$state|off|xterm|$tty", id, 105, tty)
+        assert !p.exclusive && p.warning.contains("is off")
+    }
+    assert pane_info("%9|105|0|0|0|0|always|xterm|$tty", id, 105, tty).warning.contains("csi-u")
+    assert !pane_info("", id, 105, tty).exclusive
+}
+
+test "footer paths shorten only home descendants and use the nearest safe branch" {
+    assert home_path("/a/home", "/a/home/") == "~"
+    assert home_path("/a/home/src", "/a/home") == "~/src"
+    assert home_path("/a/homework", "/a/home") == "/a/homework"
+    assert home_path("/a/home", "") == "/a/home"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/home/repo/.git")?
+        std.sys.Fs.make_dir_all("/a/home/repo/src")?
+        std.sys.write_text("/a/home/repo/.git/HEAD", "ref: refs/heads/render/rows\n")?
+        assert display_branch("/a/home/repo/src") == "render/rows"
+        std.sys.write_text("/a/home/repo/src/.git", "gitdir: ../.git")?
+        assert display_branch("/a/home/repo/src").is_empty()
+        std.sys.write_text("/a/home/repo/.git/HEAD", "detached\n")?
+        assert display_branch("/a/home/repo").is_empty()
+    }
+}
+
+test "terminal color depth follows the multiplexer's hints and the explicit override" {
+    provide { std.sys.Env.Test } {
+        let opts = piwire.Options {}
+        std.sys.Env.Test.set("WT_SESSION", "yes")
+        assert use_rgb(opts)
+        std.sys.Env.Test.set("TMUX", "/private/server,1,1")
+        assert !use_rgb(opts)
+        std.sys.Env.Test.set("COLORTERM", "24BIT")
+        assert use_rgb(opts)
+        opts.true_color = .Some(false)
+        assert !use_rgb(opts)
+        std.sys.Env.Test.set("PI_TRUE_COLOR", "1")
+        assert use_rgb(opts)
+    }
+}

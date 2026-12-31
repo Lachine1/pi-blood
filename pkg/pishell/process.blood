@@ -1,0 +1,144 @@
+namespace pishell
+
+// Poll in short slices so even a silent child with closed streams remains cancellable.
+priv const POLL_NS: u64 = 10_000_000
+priv const IDLE_NS: u64 = 100_000_000
+
+priv struct Completion {
+    code: u64 = 0
+    diagnostic: str = ""
+    error: str = ""
+    aborted: bool = false
+}
+
+priv fn status_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code(code) => code.to_u64()
+        .Signal(number) => 128 + number.to_u64()
+        .Unknown => 1
+    }
+}
+
+priv fn deadline_error(seconds: f64, exited: Option<std.sys.Exit>, exit_ns: u64) -> str {
+    let duration = ""
+    std.text.push_f64_shortest_compact(mut duration, seconds)
+    let msg = "Command timed out after $duration seconds"
+    if exited is .Some(status) {
+        let elapsed = ""
+        std.text.push_f64_trimmed(mut elapsed, exit_ns.to_f64() / 1e9, 1)
+        msg.push(". The shell exited with code ${status_code(status)} after $elapsed seconds, but background processes it started kept writing output until the timeout.")
+    }
+    msg
+}
+
+// None = polling interval elapsed, Some(0) = EOF. Neither implies process exit.
+priv fn read_pipe(mut child: std.sys.IoChild, stderr: bool, mut chunk: std.bytes.Bytes, wait_ns: u64) -> Option<u64> fails { std.sys.IoError } {
+    chunk.clear()
+    let read = if stderr {
+        try child.read_stderr_within(mut chunk, wait_ns)
+    } else {
+        try child.read_stdout_within(mut chunk, wait_ns)
+    }
+    match move read {
+        .Ok(n) => .Some(n)
+        .Err(e) => {
+            if e.kind is .TimedOut | .WouldBlock { return .None }
+            fail e
+        }
+    }
+}
+
+// Bash merges at the file-descriptor level to preserve write ordering. Search parsers
+// consume only stdout, with a separate, bounded diagnostic stream. Returning false from
+// receive stops a search as soon as we have proof of the extra result beyond its limit.
+priv fn pump(cmd: std.sys.Command, seconds: f64, cancelled: () -> bool, receive: ([u8], u64) -> bool) -> Completion needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let merged = cmd.stderr is .MergeStdout
+    let abort_text = if merged { "Command aborted" } else { "Operation aborted" }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: cmd.stderr.clone(), own_group: true, reset_sigpipe: true
+    }
+    // Own the deadline, not just a timeout on a single read or a wait for the leader.
+    let timeout_ns = (seconds * 1e9).ceil().to_u64()
+    if cancelled() { return Completion { error: abort_text, aborted: true } }
+    let child = std.sys.spawn_io(cmd, options)?
+    let started = std.sys.Clock.now()
+    // abort closes the pipes and reaps the leader. Even after try_wait it releases any
+    // remaining members of the owned group; close_exit would instead block draining them.
+    defer std.sys.IoChild.abort(move child)
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let errors = std.bytes.Bytes.new()
+    let out_eof = false
+    let err_eof = merged
+    let exited: Option<std.sys.Exit> = .None
+    let exit_ns: u64 = 0
+    let last_write: u64 = 0
+    loop {
+        if cancelled() { return Completion { error: abort_text.clone(), aborted: true } }
+        let elapsed = std.sys.Clock.now() - started
+        if timeout_ns != 0 && elapsed >= timeout_ns {
+            return Completion { error: deadline_error(seconds, exited, exit_ns) }
+        }
+        if exited.is_none() {
+            exited = child.try_wait()?
+            if exited.is_some() {
+                exit_ns = elapsed
+                last_write = elapsed
+            }
+        }
+        // Pi #5303: descendants can keep a pipe open. Release a quiet pipe after the
+        // grace period, but re-arm it on each write. A zero-time poll checks for backlog.
+        let idle = exited.is_some() && elapsed - last_write >= IDLE_NS
+        let wait_ns = if idle { 0 } else if timeout_ns == 0 { POLL_NS } else {
+            std.num.min(POLL_NS, timeout_ns - elapsed)
+        }
+        let wrote = false
+        if !out_eof {
+            if read_pipe(mut child, false, mut chunk, wait_ns)? is .Some(n) {
+                out_eof = n == 0
+                if n > 0 {
+                    if !receive(chunk, elapsed) { return Completion {} }
+                    wrote = true
+                }
+            }
+        }
+        if !err_eof {
+            let err_wait = if out_eof { wait_ns } else { 0 }
+            if read_pipe(mut child, true, mut chunk, err_wait)? is .Some(n) {
+                err_eof = n == 0
+                if n > 0 {
+                    let keep = std.num.min(n, MAX_BYTES - errors.len())
+                    errors.push_bytes(chunk.view_range(0, keep))
+                    wrote = true
+                }
+            }
+        }
+        if wrote {
+            last_write = std.sys.Clock.now() - started
+        } else if merged {
+            // Let Bash flush a partial batch even when the writer falls silent.
+            chunk.clear()
+            let _ = receive(chunk, elapsed)
+        }
+        if (out_eof && err_eof) || (idle && !wrote) {
+            if exited.is_none() { exited = child.wait_within(wait_ns)? }
+            if exited is .Some(status) {
+                if status is .Unknown { return Completion { error: "Command terminated without an exit code" } }
+                return Completion { code: status_code(status), diagnostic: std.text.from_utf8_lossy(errors).trim() }
+            }
+        }
+    }
+}
+
+priv fn execute(cmd: std.sys.Command, timeout: f64, cancelled: () -> bool, receive: ([u8], u64) -> bool) -> Completion needs { std.sys.Process, std.sys.Clock } {
+    pump(cmd, timeout, cancelled, receive) catch {
+        e => Completion { error: "Failed to run ${cmd.program}: $e" }
+    }
+}
+
+// Flush a final incomplete scalar or throttled batch on all exits, including
+// cancellation. Flushing is not another chance to alter the decided status.
+priv fn execute_stream(cmd: std.sys.Command, timeout: f64, cancelled: () -> bool, receive: ([u8], u64, bool) -> bool) -> Completion needs { std.sys.Process, std.sys.Clock } {
+    let done = execute(cmd, timeout, cancelled) { bytes, elapsed => receive(bytes, elapsed, false) }
+    let _ = receive(b"", 0, true)
+    done
+}

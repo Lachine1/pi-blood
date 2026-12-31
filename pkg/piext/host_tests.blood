@@ -1,0 +1,211 @@
+namespace piext
+
+priv const LOADER: str = "pkg/piext/host.mjs"
+
+// All extension code is local, generated in a fresh temporary directory and
+// deleted afterwards. Even a type-only import must not require npm or Pi.
+priv const FIXTURE: str = """
+    import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+    import { writeSync } from "node:fs";
+    console.log("stdout is not a protocol");
+    writeSync(1, '{"seq":1,"kind":"allow"}\\n');
+    console.error("extension diagnostics");
+    if (Object.keys(process.env).some(k => k !== "PATH" && k !== "PWD")) throw Error("inherited environment");
+    export default async function (pi: ExtensionAPI) {
+      let seen: number = 0;
+      const remove = pi.on("tool_call", () => ({ block: true, reason: "stale" }));
+      remove();
+      pi.on("tool_call", async (event, ctx) => {
+        if (event.type !== "tool_call" || event.toolCallId !== "call-1") throw Error("wrong event");
+        seen++;
+        if (event.toolName === "bash" && event.input.command === "blocked") {
+          ctx.ui.notify("stopped", "warning");
+          return { block: true, reason: "fixture policy" };
+        }
+      });
+      pi.on("tool_call", event => {
+        if (event.toolName === "bash") throw Error("failed to stop at first block");
+      });
+      pi.registerCommand("seen", { handler: async (args, ctx) => {
+        ctx.ui.notify(args + ":" + seen);
+        pi.sendMessage({ customType: "fixture", content: "ready", display: true });
+      }});
+      pi.registerTool({
+        name: "local_echo", label: "Echo", description: "Return a test string",
+        parameters: {type:"object", properties:{value:{type:"string"}}, required:["value"]},
+        async execute(id, input, signal, onUpdate, ctx) {
+          process.stdout.write("unframed output");
+          ctx.ui.notify("ran");
+          return { content: [{type:"text", text:input.value}], details:{id, cwd:ctx.cwd, seen, pid:process.pid} };
+        }
+      });
+    }
+    """
+
+priv fn blocked_call() -> piwire.Call {
+    piwire.Call { id: "call-1", name: "bash", args: r#"{"command":"blocked"}"# }
+}
+
+test "piext: disabled means no filesystem or native spawn" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let h = open("missing-loader", [], "missing-directory")
+        assert h.error == "" && h.schemas.is_empty() && h.commands.is_empty()
+        assert before(h, blocked_call(), { => false }) == ""
+        assert run(h, blocked_call(), { => false }).is_error
+        close(h)
+    }
+}
+
+test "piext: explicit TS, block first, tools, notices, close and fresh registration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("piext-fixture")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = t.join("fixture name.ts")?
+        std.sys.write_text(file, FIXTURE)?
+        std.sys.write_text(t.join("ignored.mjs")?, "throw Error('unexpected discovery')")?
+        let h = open(LOADER, ["./fixture name.ts", file.clone()], t.path())
+        assert h.error == ""
+        assert h.schemas.len() == 1 && h.commands == ["seen"]
+        assert piwire.field(h.schemas[0], "name") == "local_echo"
+        assert piwire.raw(piwire.raw(h.schemas[0], "parameters"), "required") == r#"["value"]"#
+        assert before(h, blocked_call(), { => false }) == "fixture policy"
+        assert take_notices(h) == ["stopped"] && take_notices(h).is_empty()
+        let input = "line one\n\"two\" ${std.text.repeat("🌱", 32_768)}"
+        let call = piwire.Call { id: "call-1", name: "local_echo", args: "{\"value\":${piwire.quote(input)}}" }
+        assert before(h, call, { => false }) == ""
+        let result = run(h, call, { => false })
+        assert result.text == input && !result.is_error
+        assert piwire.field(piwire.vector(result.content)[0], "text") == input
+        assert piwire.field(result.details, "id") == "call-1"
+        assert piwire.field(result.details, "cwd") == t.path()
+        assert piwire.raw(result.details, "seen") == "2"
+        assert take_notices(h) == ["ran"]
+        assert command(h, "seen", "check") == "check:2\nready"
+        let pid = std.num.parse_u64(piwire.raw(result.details, "pid"))?
+        std.sys.Process.kill(pid, 0)?
+        close(h)
+        let probe = try std.sys.Process.kill(pid, 0)
+        assert probe.is_err()
+        let fresh = open(LOADER, [file], t.path())
+        defer close(fresh)
+        assert fresh.error == ""
+        assert !before(h, call, { => false }).is_empty()
+        close(h)
+        assert command(fresh, "seen", "again") == "again:0\nready"
+        assert before(fresh, blocked_call(), { => false }) == "fixture policy"
+        assert command(fresh, "seen", "again") == "again:1\nready"
+    }
+}
+
+test "piext: unsupported APIs and invalid entry points never allow a call" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("piext-invalid")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("event.mjs")?, "export default pi => pi.on('session_start', () => {})")?
+        std.sys.write_text(t.join("method.mjs")?, "export default pi => pi.registerFlag('a', {})")?
+        std.sys.write_text(t.join("not-local.js")?, "export default () => {}")?
+        for path in ["event.mjs", "method.mjs", "not-local.js", "missing.ts", "."] {
+            let h = open(LOADER, [path.clone()], t.path())
+            assert !h.error.is_empty()
+            if path == "event.mjs" { assert h.error.contains("session_start") }
+            if path == "method.mjs" { assert h.error.contains("registerFlag") }
+            assert before(h, blocked_call(), { => false }) == h.error
+            close(h)
+        }
+    }
+}
+
+test "piext: handler failure, malformed input and oversized results are not success" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("piext-limits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("guard.mjs")?, """
+            export default pi => {
+              pi.on("tool_call", event => {
+                if (event.toolName === "bash") throw Error("broken guard");
+                return {block:true};
+              });
+              pi.registerTool({name:"large", description:"large", parameters:{type:"object"},
+                execute: async () => ({content:[{type:"text", text:"x".repeat(1100000)}]})});
+              pi.registerCommand("dialog", {handler: async (_, ctx) => ctx.ui.confirm("unsupported")});
+            }
+            """)?
+        let h = open(LOADER, ["guard.mjs"], t.path())
+        defer close(h)
+        assert h.error == ""
+        assert before(h, blocked_call(), { => false }).contains("broken guard")
+        let other = piwire.Call { id: "call", name: "large" }
+        assert !before(h, other, { => false }).is_empty()
+        assert command(h, "dialog", "").contains("confirm")
+        let bad = piwire.Call { id: "call", name: "large", args: "{}\n{}" }
+        assert run(h, bad, { => false }).is_error
+        let over = run(h, other, { => false })
+        assert over.is_error && over.text.contains("limit")
+    }
+}
+
+test "piext: cancelling a pending hook retires its host, not just the reply" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("piext-cancel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("pending.mjs")?, """
+            import { writeFileSync } from 'node:fs';
+            export default pi => pi.on('tool_call', async () => {
+              writeFileSync('started', 'ok');
+              await new Promise(() => {});
+            });
+            """)?
+        let h = open(LOADER, ["pending.mjs"], t.path())
+        defer close(h)
+        assert h.error == ""
+        let marker = t.join("started")?
+        let start = std.sys.Clock.now()
+        let why = before(h, blocked_call(), { => std.sys.Fs.exists(marker) ?? false })
+        assert why.contains("aborted") && std.sys.Clock.now() - start < 2_000_000_000
+        assert !before(h, blocked_call(), { => false }).is_empty()
+    }
+}
+
+test "piext: a silent hook has a deadline and leaves no usable stream" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("piext-silent")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("silent.mjs")?, "export default pi => pi.on('tool_call', () => new Promise(() => {}))")?
+        let h = open(LOADER, ["silent.mjs"], t.path())
+        defer close(h)
+        assert h.error == ""
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.millis(1_000))
+            assert before(h, blocked_call(), { => false }).contains("timed out")
+        }
+        assert before(h, blocked_call(), { => false }).contains("closed")
+    }
+}
+
+test "piext: stale allow and unbounded bytes from a faulty loader fail closed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("piext-framing")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let faulty = t.join("test loader.mjs")?
+        std.sys.write_text(faulty, """
+            import { writeSync } from 'node:fs';
+            import { createInterface } from 'node:readline';
+            for await (const line of createInterface({input:process.stdin})) {
+              const {op, seq, name} = JSON.parse(line);
+              if (op === 'open') writeSync(3, JSON.stringify({seq, kind:'ready'}) + '\\n');
+              else if (name === 'large') writeSync(3, 'x'.repeat(1100000));
+              else writeSync(3, JSON.stringify({seq:seq - 1, kind:'allow'}) + '\\n');
+            }
+            """)?
+        for name in ["stale", "large"] {
+            let h = open(faulty, ["test.ts"], t.path())
+            defer close(h)
+            assert h.error == ""
+            let call = piwire.Call { id: "call", name: name.clone() }
+            let why = before(h, call, { => false })
+            if name == "stale" { assert why.contains("unexpected reply") }
+            else { assert why.contains("frame limit") }
+            assert before(h, call, { => false }).contains("closed")
+        }
+    }
+}

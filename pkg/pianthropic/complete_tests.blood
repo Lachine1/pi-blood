@@ -1,0 +1,77 @@
+// Explicit loopback only. The consumer runs through piai's native libcurl
+// transport; the peer is an in-process test fixture, not an external service.
+namespace pianthropic
+
+test "anthropic complete: cancellation and invalid requests stop before I/O" {
+    provide { std.sys.Clock.Fixed, piai.Curl } {
+        let req = piwire.Request { api: "anthropic-messages", provider: "anthropic", model: "test" }
+        let seen: Vec<str> = []
+        let cancelled = complete(req, { => true }) { e => seen.push(e.clone()) }
+        let rejected = complete(req, { => false }) { e => seen.push(e.clone()) }
+        assert cancelled.stop == "aborted" && rejected.stop == "error" && seen.is_empty()
+        assert rejected.error.contains("API key")
+    }
+}
+
+priv fn incoming(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 16_384 {
+        if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { break }
+        let request = bytes.to_str() ?? ""
+        let split = request.find("\r\n\r\n") ?? request.len()
+        if split == request.len() { continue }
+        for line in request[..split].lines() {
+            if line.starts_with("Content-Length: ") {
+                let size = std.num.parse_u64(line[16..].trim()) ?? 0
+                if request.len() - split - 4 >= size { return request }
+            }
+        }
+    }
+    ""
+}
+
+@timeout(ms: 8000)
+test "anthropic complete: loopback POST streams before message_stop and finishes without HTTP EOF" {
+    provide { piai.Curl, std.sys.Clock.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = piwire.Request {
+            api: "anthropic-messages", provider: "anthropic", model: "test", base_url: "http://127.0.0.1:$port/v1/",
+            api_key: "fixture-only", retries: 0, timeout_ms: 4000, messages: [r#"{"role":"user","content":"hello"}"#]
+        }
+        let first = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move first)
+        scope {
+            let task = fork {
+                complete(req, { => false }) { event =>
+                    if piwire.field(event, "delta") == "hé" { first.notify_all() }
+                }
+            }
+            let fd = std.sys.Net.accept(listener) catch { e => {
+                std.tasks.Task.cancel(move task)
+                fail e
+            } }
+            defer std.sys.Net.close_quiet(move fd)
+            let request = incoming(fd) ?? ""
+            let prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            prefix.push("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":13}}}\n\n")
+            prefix.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+            prefix.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hé\"}}\n\n")
+            let begin = try std.sys.Net.send(fd, prefix)
+            let live = first.wait_timeout(1_500_000_000)
+            let suffix = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            suffix.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+            suffix.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+            let end = try std.sys.Net.send(fd, suffix)
+            let out = std.tasks.Task.join_ok(move task)
+            assert begin.is_ok() && end.is_ok() && live
+            assert request.starts_with("POST /v1/messages HTTP/")
+            assert request.contains("\r\nanthropic-version: 2023-06-01\r\n")
+            assert request.contains("\r\nx-api-key: ${req.api_key}\r\n") && !request.contains("Authorization:")
+            let body = request.split("\r\n\r\n")[1].clone()
+            assert !body.contains(req.api_key) && piwire.flag(body, "stream") && piwire.field(body, "model") == req.model
+            assert out.stop == "stop" && out.error.is_empty() && out.text == "hé" && piwire.raw(out.usage, "totalTokens") == "15"
+        }
+    }
+}

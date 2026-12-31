@@ -1,0 +1,188 @@
+namespace piai
+
+priv fn replay(events: Vec<str>, mut seen: Vec<str>) -> piwire.Answer {
+    let chat = Chat {}
+    let decoder = Sse.new()
+    let bytes = std.bytes.of_str("data: ${std.text.join(events, "\r\n\r\ndata: ")}")
+    for i in 0..bytes.len() {
+        let more = feed_chat(mut chat, mut decoder, bytes[i..i + 1], i + 1 == bytes.len()) { e => seen.push(e.clone()) }
+        if !more { break }
+    }
+    finish_chat(chat, false, "") { e => seen.push(e.clone()) }
+}
+
+priv fn event_names(events: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in events { out.push(piwire.field(event, "type")) }
+    out
+}
+
+test "chat stream: fragmented text, null chunks, trailing usage and DONE" {
+    let seen: Vec<str> = []
+    let answer = replay([
+        "null",
+        r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"hell"},"finish_reason":null}]}"#,
+        r#"{"choices":[{"delta":{"content":"ó 😀\n"},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":6,"cache_write_tokens":2},"completion_tokens_details":{"reasoning_tokens":5}}}"#,
+        "[DONE]", "ignored"
+    ], mut seen)
+    assert answer.stop == "stop" && answer.error.is_empty()
+    assert answer.text == "helló 😀\n" && answer.calls.is_empty()
+    assert answer.content == piwire.array([piwire.text_block(answer.text)])
+    assert event_names(seen) == ["text_start", "text_delta", "text_delta", "text_end"]
+    assert piwire.field(seen[1], "delta") == "hell" && piwire.field(seen[2], "delta") == "ó 😀\n"
+    assert piwire.field(seen[3], "content") == answer.text
+    for event in seen {
+        assert piwire.raw(event, "contentIndex") == "0"
+        assert piwire.raw(event, "partial").is_empty()
+    }
+    let usage = std.json.Value.parse(answer.usage)?
+    assert usage.get("input")?.as_u64() == .Some(12)
+    assert usage.get("output")?.as_u64() == .Some(8)
+    assert usage.get("cacheRead")?.as_u64() == .Some(6)
+    assert usage.get("cacheWrite")?.as_u64() == .Some(2)
+    assert usage.get("reasoning")?.as_u64() == .Some(5)
+    assert usage.get("totalTokens")?.as_u64() == .Some(28)
+    assert usage.get("cost")?.get("total")?.as_u64() == .Some(0)
+}
+
+test "chat stream: independent mixed reasoning, text, and parallel function calls by index or id" {
+    let seen: Vec<str> = []
+    let answer = replay([
+        r#"{"choices":[{"delta":{"content":"ans","reasoning":"duplicate","reasoning_content":"think","tool_calls":[{"index":0,"id":"call-a","type":"function","function":{"name":"read","arguments":"{\"path\":\"a"}},{"index":1,"id":"call-b","function":{"name":"grep","arguments":""}},{"id":"call-c","function":{"name":"ls","arguments":"{"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_content":" now","tool_calls":[{"id":"call-c","function":{"arguments":"}"}},{"index":1,"id":"new-id","function":{"name":null,"arguments":"{\"pattern\":\"TODO\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"content":"wer","tool_calls":[{"index":0,"function":{"arguments":".md\"}"}}]},"finish_reason":"tool_calls","usage":{"prompt_tokens":13,"completion_tokens":6,"prompt_cache_hit_tokens":9,"reasoning_tokens":3}}]}"#,
+        "[DONE]"
+    ], mut seen)
+    assert answer.stop == "toolUse" && answer.error.is_empty()
+    assert answer.text == "answer" && answer.thinking == "think now"
+    assert answer.calls.len() == 3
+    assert answer.calls[0].id == "call-a" && answer.calls[0].name == "read" && answer.calls[0].args == r#"{"path":"a.md"}"#
+    assert answer.calls[1].id == "call-b" && answer.calls[1].args == r#"{"pattern":"TODO"}"#
+    assert answer.calls[2].name == "ls" && answer.calls[2].args == "{}"
+    assert piwire.raw(answer.usage, "input") == "4" && piwire.raw(answer.usage, "reasoning") == "3"
+    let content = piwire.vector(answer.content)
+    assert content.len() == 5
+    assert piwire.field(content[0], "thinkingSignature") == "reasoning_content"
+    assert piwire.field(content[0], "thinking") == answer.thinking
+    assert piwire.field(content[1], "text") == answer.text
+    assert content[2] == piwire.call_json(answer.calls[0])
+    assert event_names(seen) == [
+        "thinking_start", "thinking_delta", "text_start", "text_delta", "toolcall_start", "toolcall_delta", "toolcall_start", "toolcall_delta", "toolcall_start", "toolcall_delta",
+        "thinking_delta", "toolcall_delta", "toolcall_delta", "text_delta", "toolcall_delta", "thinking_end", "text_end", "toolcall_end", "toolcall_end", "toolcall_end"
+    ]
+    assert piwire.field(seen[4], "id") == "call-a" && piwire.field(seen[4], "toolName") == "read"
+    assert piwire.raw(seen[11], "contentIndex") == "4" && piwire.raw(seen[12], "contentIndex") == "3"
+    assert piwire.raw(seen[17], "toolCall") == content[2] && piwire.raw(seen[19], "toolCall") == content[4]
+}
+
+test "chat stream: deferred id and name arrive before an authoritative call is emitted" {
+    let seen: Vec<str> = []
+    let answer = replay([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":3,"function":{"arguments":"{\"path\":"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":3,"id":"x","function":{"name":"read","arguments":"\"p\"}"}}]},"finish_reason":"function_call"}]}"#
+    ], mut seen)
+    assert answer.stop == "toolUse" && answer.calls.len() == 1
+    assert answer.calls[0].args == r#"{"path":"p"}"#
+    assert piwire.field(seen[0], "id") == "x" && piwire.field(seen[0], "toolName") == "read"
+}
+
+test "chat stream: a function name split before arguments is emitted as a single name" {
+    let seen: Vec<str> = []
+    let answer = replay([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"re"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ad","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+    ], mut seen)
+    assert answer.stop == "toolUse" && answer.calls.len() == 1
+    assert answer.calls[0].name == "read" && piwire.field(seen[0], "toolName") == "read"
+}
+
+test "chat stream: signed reasoning stays out of deltas and replays only for the original model" {
+    let seen: Vec<str> = []
+    let answer = replay([
+        r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"A"}],"reasoning_opaque":"not-needed"}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"B"},{"type":"reasoning.text","signature":"signed","format":"v1"},{"type":"reasoning.text","index":1,"signature":"other"},{"type":"reasoning.encrypted","data":"blob"},{"type":"invalid"}],"content":"done"},"finish_reason":"stop"}]}"#
+    ], mut seen)
+    assert answer.stop == "stop" && answer.thinking.is_empty() && answer.text == "done"
+    assert !piwire.array(seen).contains("signed")
+    let history = "{\"role\":\"assistant\",\"api\":\"openai-completions\",\"provider\":\"openai\",\"model\":\"one\",\"content\":${answer.content}}"
+    let req = piwire.Request { model: "one", messages: [history] }
+    let msg = std.json.Value.parse(request_body(req))?.get("messages")?.at(0)?
+    let details = msg.get("reasoning_details")?
+    assert details.len() == 3 && msg.get_view("reasoning_opaque").is_none()
+    assert details.at(0)?.get("text")?.as_str() == .Some("AB")
+    assert details.at(0)?.get("signature")?.as_str() == .Some("signed")
+    assert details.at(0)?.get("format")?.as_str() == .Some("v1")
+    assert details.at(1)?.get("text")?.as_str() == .Some("")
+    assert details.at(2)?.get("data")?.as_str() == .Some("blob")
+    req.model = "two"
+    assert !request_body(req).contains("reasoning_details")
+}
+
+test "chat stream: latest opaque signature accompanies accumulated reasoning text" {
+    let seen: Vec<str> = []
+    let answer = replay([
+        r#"{"choices":[{"delta":{"reasoning_text":"step","reasoning_opaque":"old"}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_text":" two","reasoning_opaque":"new","content":"done"},"finish_reason":"stop"}]}"#
+    ], mut seen)
+    assert answer.stop == "stop" && answer.thinking == "step two" && !answer.content.contains("old")
+    let history = "{\"role\":\"assistant\",\"api\":\"openai-completions\",\"provider\":\"openai\",\"model\":\"mini\",\"content\":${answer.content}}"
+    let body = request_body(piwire.Request { model: "mini", messages: [history] })
+    let msg = std.json.Value.parse(body)?.get("messages")?.at(0)?
+    assert msg.get("reasoning_opaque")?.as_str() == .Some("new")
+    assert msg.get("reasoning_text")?.as_str() == .Some("step two")
+}
+
+test "chat stream: truncated turns never publish executable calls, even when one sibling looks complete" {
+    let start = r#"{"choices":[{"delta":{"content":"part","tool_calls":[{"index":0,"id":"a","function":{"name":"ls","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#
+    let seen: Vec<str> = []
+    let cut = replay([start.clone(), r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#, "[DONE]"], mut seen)
+    assert cut.stop == "length" && cut.calls.is_empty() && cut.text == "part"
+    assert !cut.content.contains("toolCall") && !event_names(seen).contains("toolcall_end")
+    seen.clear()
+    let invalid = replay([start.clone(), r#"{"choices":[{"finish_reason":"tool_calls"}]}"#], mut seen)
+    assert invalid.stop == "error" && invalid.calls.is_empty() && !event_names(seen).contains("toolcall_end")
+    let incomplete = replay([start, "[DONE]"], mut seen)
+    assert incomplete.stop == "error" && incomplete.error.contains("finish_reason") && incomplete.calls.is_empty()
+    let wrong = replay([r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"ls","arguments":"[]"}}]},"finish_reason":"tool_calls"}]}"#], mut seen)
+    assert wrong.stop == "error" && wrong.calls.is_empty()
+}
+
+test "chat stream: abort and transport failure preserve text but do not finalize tools" {
+    let data = "data: "
+    data.push(r#"{"choices":[{"delta":{"content":"partial","tool_calls":[{"index":0,"id":"one","function":{"name":"ls","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#)
+    let chat = Chat {}
+    let decoder = Sse.new()
+    let seen: Vec<str> = []
+    let accepted = feed_chat(mut chat, mut decoder, data, true) { e => seen.push(e.clone()) }
+    assert accepted && piwire.field(seen[1], "delta") == "partial"
+    let aborted = finish_chat(chat, true, "") { e => seen.push(e.clone()) }
+    assert aborted.stop == "aborted" && aborted.text == "partial" && aborted.calls.is_empty()
+    let broken = finish_chat(chat, false, "Transfer failed") { e => seen.push(e.clone()) }
+    assert broken.stop == "error" && broken.text == "partial" && broken.calls.is_empty()
+    assert !event_names(seen).contains("toolcall_end")
+}
+
+test "chat stream: provider errors are values without untrusted response bodies" {
+    let seen: Vec<str> = []
+    for bad in ["invalid JSON", r#"{"error":{"message":"do-not-reflect"}}"#, r#"{"choices":[{"finish_reason":"unknown-do-not-reflect"}]}"#, r#"{"choices":[{"finish_reason":"content_filter"}]}"#] {
+        let answer = replay([bad.clone()], mut seen)
+        assert answer.stop == "error" && !answer.error.is_empty() && !answer.error.contains("do-not-reflect")
+    }
+    let chat = Chat {}
+    let decoder = Sse.new()
+    assert !feed_chat(mut chat, mut decoder, "event: error\ndata: do-not-reflect\n\n", false, { _ => () })
+    assert !chat.error.is_empty() && !chat.error.contains("do-not-reflect")
+    assert seen.is_empty()
+}
+
+test "chat stream: OpenRouter BYOK accounting, asymmetric cache counters and overflow handling" {
+    let raw = std.json.Value.parse(r#"{"prompt_tokens":1,"cached_tokens":5,"completion_tokens":2,"cost":0.25,"is_byok":true,"cost_details":{"upstream_inference_cost":0.125}}"#)?
+    let usage = std.json.Value.parse(chunk_usage(raw, "openrouter"))?
+    assert usage.get("input")?.as_u64() == .Some(0) && usage.get("totalTokens")?.as_u64() == .Some(7)
+    assert usage.get("cost")?.get("total")?.as_f64() == .Some(0.375)
+    assert usage.get("cost")?.get("totalFromProvider")?.as_bool() == .Some(true)
+    let oversized = std.json.Value.parse(r#"{"completion_tokens":18446744073709551615,"cached_tokens":1}"#)?
+    assert piwire.raw(chunk_usage(oversized, "openai"), "totalTokens") == "18446744073709551615"
+}

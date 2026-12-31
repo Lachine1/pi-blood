@@ -1,0 +1,104 @@
+namespace piai
+
+test "chat request: Pi transcript, schemas, and tool arguments have the right wire types" {
+    let req = piwire.Request {
+        model: "mini", api_key: "not-in-the-body", system: "Use \"read\".\n", max_tokens: 300,
+        messages: [
+            r#"{"role":"system","content":"skip-mirrored-prompt"}"#,
+            r#"{"role":"user","content":"hello"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"Reading"},{"type":"text","text":" now."},{"type":"toolCall","id":"tc1","name":"read","arguments":{"path":"a.txt"}}]}"#,
+            r#"{"role":"toolResult","toolCallId":"tc1","toolName":"read","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}],"details":"private"}"#,
+            r#"{"role":"user","content":[{"type":"text","text":"hi!"}]}"#
+        ],
+        tools: [r#"{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}},"constrainedSampling":{"type":"json_schema","strict":"prefer"}}"#]
+    }
+    let body = request_body(req)
+    assert !body.contains(req.api_key) && !body.contains("private") && !body.contains("skip-mirrored")
+    let json = std.json.Value.parse(body)?
+    assert json.get("model")?.as_str() == .Some("mini")
+    assert json.get("stream")?.as_bool() == .Some(true)
+    assert json.get("stream_options")?.get("include_usage")?.as_bool() == .Some(true)
+    assert json.get("store")?.as_bool() == .Some(false)
+    assert json.get("max_completion_tokens")?.as_u64() == .Some(300)
+    let messages = json.get("messages")?
+    assert messages.len() == 5
+    assert messages.at(0)?.get("role")?.as_str() == .Some("system")
+    assert messages.at(0)?.get("content")?.as_str() == .Some(req.system.clone())
+    assert messages.at(1)?.get("content")?.as_str() == .Some("hello")
+    assert messages.at(2)?.get("content")?.as_str() == .Some("Reading now.")
+    let call = messages.at(2)?.get("tool_calls")?.at(0)?
+    assert call.get("type")?.as_str() == .Some("function")
+    assert call.get("function")?.get("arguments")?.as_str() == .Some(r#"{"path":"a.txt"}"#)
+    assert messages.at(3)?.get("tool_call_id")?.as_str() == call.get("id")?.as_str()
+    assert messages.at(3)?.get("role")?.as_str() == .Some("tool")
+    assert messages.at(3)?.get("content")?.as_str() == .Some("one\ntwo")
+    assert messages.at(4)?.get("content")?.at(0)?.get("text")?.as_str() == .Some("hi!")
+    let tool = json.get("tools")?.at(0)?
+    assert tool.get("type")?.as_str() == .Some("function")
+    let schema = tool.get("function")?
+    assert schema.get("name")?.as_str() == .Some("read")
+    assert schema.get("description")?.as_str() == .Some("Read a file")
+    assert schema.get("parameters")?.get("properties")?.get("path")?.get("type")?.as_str() == .Some("string")
+    assert schema.get_view("constrainedSampling").is_none() && schema.get_view("strict").is_none()
+}
+
+test "chat request: omit empty tools, aborted replies and cross-model thinking; close orphan calls" {
+    let body = request_body(piwire.Request {
+        model: "o3", thinking: "high", system: "be precise",
+        messages: [
+            r#"{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"partial"}]}"#,
+            r#"{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"partial"}]}"#,
+            r#"{"role":"assistant","provider":"elsewhere","content":[{"type":"thinking","thinking":"private","thinkingSignature":"reasoning"},{"type":"toolCall","name":"read","id":"call|a/b+","arguments":{}}]}"#,
+            r#"{"role":"user","content":"again"}"#
+        ]
+    })
+    let obj = std.json.Value.parse(body)?
+    assert obj.get_view("tools").is_none() && obj.get_view("max_completion_tokens").is_none()
+    assert obj.get("reasoning_effort")?.as_str() == .Some("high")
+    assert !body.contains("private") && !body.contains("partial")
+    let messages = obj.get("messages")?
+    assert messages.len() == 4 && messages.at(0)?.get("role")?.as_str() == .Some("developer")
+    assert messages.at(1)?.get("content")?.is_null()
+    assert messages.at(1)?.get("tool_calls")?.at(0)?.get("id")?.as_str() == .Some("call_a_b_")
+    assert messages.at(2)?.get("tool_call_id")?.as_str() == .Some("call_a_b_")
+    assert messages.at(2)?.get("content")?.as_str() == .Some("No result provided")
+}
+
+test "chat request: image-only user, tool image grouping, and empty output placeholder" {
+    let body = request_body(piwire.Request {
+        model: "vision",
+        messages: [
+            r#"{"role":"user","content":[{"type":"text","text":""},{"type":"image","mimeType":"image/png","data":"ZmFrZQ=="}]}"#,
+            r#"{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"a","arguments":{}},{"type":"toolCall","name":"read","id":"b","arguments":{}}]}"#,
+            r#"{"role":"toolResult","toolCallId":"a","content":[{"type":"image","mimeType":"image/png","data":"ZmFrZQ=="}]}"#,
+            r#"{"role":"toolResult","toolCallId":"b","content":[{"type":"text","text":"  \t"}]}"#
+        ]
+    })
+    let messages = std.json.Value.parse(body)?.get("messages")?
+    assert messages.len() == 5
+    let user = messages.at(0)?.get("content")?
+    assert user.len() == 1
+    assert user.at(0)?.get("image_url")?.get("url")?.as_str() == .Some("data:image/png;base64,ZmFrZQ==")
+    assert messages.at(2)?.get("content")?.as_str() == .Some("(see attached image)")
+    assert messages.at(3)?.get("content")?.as_str() == .Some("(no tool output)")
+    assert messages.at(4)?.get("role")?.as_str() == .Some("user")
+    assert messages.at(4)?.get("content")?.at(1)? == user.at(0)?
+}
+
+test "chat request: cross-provider item ids keep the upstream stable suffix" {
+    assert tool_id("abc|long-body-id-long-body-id-long-body-id-long-body-id", true) == "abc_10g6p891"
+}
+
+test "chat request: reasoning replay is allowlisted and only for the originating model" {
+    let body = request_body(piwire.Request {
+        provider: "deepseek", model: "example", system: "prompt", max_tokens: 500, thinking: "low",
+        messages: [r#"{"role":"assistant","provider":"deepseek","api":"openai-completions","model":"example","content":[{"type":"thinking","thinking":"plan","thinkingSignature":"reasoning_content"},{"type":"text","text":"done"}]}"#]
+    })
+    let obj = std.json.Value.parse(body)?
+    assert obj.get("max_tokens")?.as_u64() == .Some(500) && obj.get_view("store").is_none()
+    assert obj.get("messages")?.at(0)?.get("role")?.as_str() == .Some("system")
+    assert obj.get("messages")?.at(1)?.get("reasoning_content")?.as_str() == .Some("plan")
+    assert obj.get("messages")?.at(1)?.get("content")?.as_str() == .Some("done")
+    assert request_body(piwire.Request { model: "x", tools: ["{"] }).is_empty()
+    assert request_body(piwire.Request { model: "x", messages: ["not a message"] }).is_empty()
+}

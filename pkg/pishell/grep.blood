@@ -1,0 +1,103 @@
+namespace pishell
+
+priv struct Matches {
+    rows: Rows = Rows {}
+    matches: u64 = 0
+    last_file: str = ""
+    last_line: u64 = 0
+    file: str = ""
+    field: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Pi truncates at 500 UTF-16 code units without cutting a surrogate pair.
+priv fn shorten(s: str, mut rows: Rows) -> str {
+    if s.len() <= 500 { return s.clone() }
+    let units: u64 = 0
+    for (at, ch) in s.char_indices() {
+        let cp: u32 = ch
+        units += if cp > 0xffff { 2 } else { 1 }
+        if units > 500 {
+            rows.shortened = true
+            return "${s[..at]}... [truncated]"
+        }
+    }
+    s.clone()
+}
+
+priv fn grep_line(mut state: Matches, args: Arguments, line: str) -> bool {
+    let split = std.bytes.find_byte2(line, 0, line.len(), ':', '-')
+    if split == line.len() { return true }
+    let number = std.num.parse_u64(line[..split]) ?? 0
+    if number == 0 { return true }
+    let is_match = line.byte(split) == ':'
+    let limited = state.matches >= args.limit
+    let in_window = state.file == state.last_file && number >= state.last_line && number - state.last_line <= args.context
+    if !limited || in_window {
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        let body = shorten(line[split + 1..end].clone(), mut state.rows)
+        if !limited && is_match {
+            add_row(mut state.rows, "${state.file}:$number: $body")
+            state.matches += 1
+            if state.matches == args.limit {
+                state.last_file = state.file.clone()
+                state.last_line = number
+            }
+        } else {
+            add_row(mut state.rows, "${state.file}-$number- $body")
+        }
+    }
+    // An extra match inside the last match's trailing window is shown as
+    // context; do not stop until that entire window has been received.
+    if limited && is_match { state.rows.extra = true }
+    !state.rows.extra || (in_window && number - state.last_line < args.context)
+}
+
+// ripgrep --null -Hn emits path NUL (lineNumber ':' match | lineNumber '-' context) LF.
+// Always drain the entire line, but retain only enough for its number and 500 UTF-16 units.
+priv fn grep_chunk(mut state: Matches, args: Arguments, bytes: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let path = state.file.is_empty()
+        let sep: u8 = if path { '\0' } else { '\n' }
+        let end = std.bytes.find_byte(bytes, pos, bytes.len(), sep)
+        let cap: u64 = if path { MAX_BYTES } else { 2048 }
+        let n = std.num.min(cap - state.field.len(), end - pos)
+        state.field.push_bytes(bytes[pos..pos + n])
+        if end == bytes.len() { break }
+        let text = std.text.from_utf8_lossy(state.field)
+        state.field.clear()
+        if path {
+            state.file = strip_dot_slash(text)
+        } else {
+            if !grep_line(mut state, args, text) { return false }
+            state.file = ""
+        }
+        pos = end + 1
+    }
+    true
+}
+
+priv fn run_grep(path: str, cwd: str, dir: bool, args: Arguments, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let root = if dir { path.clone() } else { std.path.parent(path) ?? "." }
+    let target = if dir { "." } else { "./${std.path.file_name(path) ?? path.clone()}" }
+    let cmd = rg_command(root, cwd)
+    for flag in ["--with-filename", "--line-number", "--no-heading", "--no-context-separator"] {
+        std.sys.arg(mut cmd, flag)
+    }
+    if args.literal { std.sys.arg(mut cmd, "--fixed-strings") }
+    if args.ignore_case { std.sys.arg(mut cmd, "--ignore-case") }
+    if args.context > 0 { std.sys.arg(mut cmd, "--context=${args.context}") }
+    if !args.glob.is_empty() {
+        let glob = if args.glob.starts_with("!") { "!${strip_dot_slash(args.glob[1..])}" } else { strip_dot_slash(args.glob) }
+        std.sys.arg(mut cmd, "--glob=$glob")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, args.pattern)
+    std.sys.arg(mut cmd, target)
+    let state = Matches {}
+    let done = execute(cmd, 0.0, cancelled) { bytes, _ => grep_chunk(mut state, args, bytes) }
+    let error = rg_error(done)
+    if !error.is_empty() { return piwire.tool_error(error) }
+    if state.matches == 0 { return piwire.ToolResult { text: "No matches found" } }
+    listing("grep", args.limit, move state.rows)
+}

@@ -1,0 +1,89 @@
+// packages/coding-agent/src/core/export-html/index.ts: preserve the Pi session-data
+// envelope. Render the selected projection as plain HTML without running user code.
+namespace pi
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn export_item(mut out: str, raw: str) {
+    let role = piwire.field(raw, "role")
+    if role == "system" { return }
+    let label = match role {
+        "user" => "You"
+        "assistant" => "Pi"
+        "toolResult" => "${piwire.field(raw, "toolName")} result"
+        "compactionSummary" | "branchSummary" => "Summary"
+        "bashExecution" => "Bash"
+        _ => role.clone()
+    }
+    let content = match role {
+        "compactionSummary" | "branchSummary" => piwire.field(raw, "summary")
+        "bashExecution" => bash_text(raw)
+        _ => piwire.text(raw)
+    }
+    out.push("<article><h2>${escape_html(label)}</h2>")
+    if piwire.flag(raw, "isError") { out.push("<strong>Tool failed</strong>") }
+    if !content.is_empty() { out.push("<pre>${escape_html(content)}</pre>") }
+    let fault = piwire.field(raw, "errorMessage")
+    if !fault.is_empty() { out.push("<pre>${escape_html(fault)}</pre>") }
+    for block in piwire.vector(piwire.raw(raw, "content")) {
+        let ty = piwire.field(block, "type")
+        if ty == "toolCall" {
+            let name = escape_html(piwire.field(block, "name"))
+            let args = escape_html(piwire.raw(block, "arguments"))
+            out.push("<details><summary>$name</summary><pre>$args</pre></details>")
+        } else if ty == "image" {
+            out.push("<p>Image attachment: ${escape_html(piwire.field(block, "mimeType"))}</p>")
+        }
+    }
+    out.push("</article>\n")
+}
+
+priv fn document(app: App) -> str {
+    let head = app.session.header.clone()
+    let entries = piwire.array(app.session.entries)
+    let agent = piwire.quote(app.agent.system.text)
+    let tools = piwire.array(app.agent.tools)
+    let data = "{\"header\":$head,\"entries\":$entries,\"leafId\":${maybe_id(app.session.leaf)},\"systemPrompt\":$agent,\"tools\":$tools}"
+    let name = pistore.session_name(app.session)
+    let title = if name.is_empty() { "Pi session" } else { escape_html(name) }
+    let timestamp = escape_html(piwire.field(head, "timestamp"))
+    let model = escape_html("${app.opts.provider}/${app.opts.model}")
+    let out = """
+    <!doctype html><html lang="en"><head><meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+    <title>$title</title><style>
+    :root {color-scheme:light dark;--dim:#51606d;--rule:#ccd4d7;--accent:#006a5f}
+    @media(prefers-color-scheme:dark){:root{--dim:#a6b6bf;--rule:#3c474e;--accent:#67ddc3}}
+    body{font:16px/1.65 system-ui,sans-serif;max-width:76ch;margin:auto;padding:clamp(1rem,4vw,3rem);overflow-wrap:anywhere}
+    header{border-bottom:2px solid var(--accent);padding-bottom:1.5rem}
+    h1{font-size:clamp(1.6rem,5vw,2.1rem);line-height:1.22;margin:0 0 .65rem;letter-spacing:-.025em}
+    header p{margin:.1rem 0;color:var(--dim)} article{padding:1.4rem 0;border-bottom:1px solid var(--rule)}
+    h2,summary{color:var(--accent);font:600 .92rem/1.6 ui-monospace,monospace;margin:0}
+    pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0 0} details pre{font: .9rem/1.6 ui-monospace,monospace}
+    summary{cursor:pointer;min-height:44px;line-height:44px}summary:focus-visible{outline:2px solid var(--accent)}
+    footer{color:var(--dim);font-size:.88rem;padding-top:2rem}
+    </style></head><body><header><h1>$title</h1><p>$model</p><p>$timestamp</p></header><main>
+    """
+    for item in app.agent.messages { export_item(mut out, item) }
+    out.push("</main><footer>This file contains the full session history, including other branches and tool results.</footer>")
+    out.push("<script id=\"session-data\" type=\"application/json\">${std.enc.base64_str(data, .Standard)}</script></body></html>\n")
+    out
+}
+
+priv fn write_export(app: App, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, document(app))?
+}
+
+priv fn export_session(app: App, requested: str) -> Reply needs { std.sys.Fs } {
+    let name = if requested.is_empty() { "pi-session-${app.session.id}.html" } else { requested.clone() }
+    let path = if std.path.is_abs(name) { name } else { std.path.join(app.opts.cwd, name) }
+    write_export(app, path) catch {
+        e => return fail_command("Cannot create session export: ${e.kind.message()}")
+    }
+    ok("{\"path\":${piwire.quote(path)}}")
+}

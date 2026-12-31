@@ -1,0 +1,23 @@
+namespace piui
+
+test "cell boundaries never cut a grapheme or an encoded scalar" {
+    let all = "e\u{301}नम🇫🇷☀️🙋‍♀️👍🏾界"
+    assert cells(all) == 13
+    assert clip(all, 4) == "e\u{301}नम"
+    assert clip(all, 5) == "e\u{301}नम🇫🇷"
+    assert clip("界", 1) == ""
+    assert clip("a☺️bc", 3) == "a☺️"
+    assert cells("한글 👩‍👩‍👦‍👦") == 7
+    let rows = wrap("ab 界e\u{301}x\n", 4)
+    assert rows.len() == 3 && rows[0].end == 3
+    assert rows[1].width == 4 && rows[2].width == 0
+    assert wrap("界", 1).len() == 1
+}
+
+test "clean strips complete control strings, CSI, bidi controls and dangling escape tails" {
+    assert clean("a\x1b[38;5;246mb\x1b[0mc") == "abc"
+    assert clean("a\x1b]8;;http://example.com\x1b\\b\x1b]8;;\x1b\\c") == "abc"
+    assert clean("a\u{9d}52;payload\u{9c}b\u{9b}6nc\x1b[1;") == "abc"
+    assert clean("a\u{202e}b\u{2066}c\x1b_bad\x1b\\d") == "abcd"
+    assert clean("a\r\nb\rc\td\x00") == "a\nb\nc    d"
+}

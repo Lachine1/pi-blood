@@ -1,0 +1,90 @@
+namespace picli
+
+// Pi tool and model patterns are anchored, with '*' as the only metacharacter.
+priv fn wildcard(pattern: str, name: str) -> bool {
+    match_segment(pattern, name, false)
+}
+
+// Resource globs also support '?' for one Unicode character. Retry a star
+// at a character boundary so '?' never consumes part of a UTF-8 sequence.
+priv fn match_segment(pattern: str, name: str, question: bool) -> bool {
+    let p: u64 = 0
+    let i: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while i < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            star = p
+            retry = i
+        } else if question && p < pattern.len() && pattern.byte(p) == '?' {
+            p += 1
+            i += std.text.decode_char(name, i).len
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(i) {
+            p += 1
+            i += 1
+        } else if star != 0 {
+            retry += if question { std.text.decode_char(name, retry).len } else { 1 }
+            i = retry
+            p = star
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn modifier(entry: str) -> bool {
+    entry.starts_with("+") || entry.starts_with("-")
+}
+
+// Settings may combine a replacement list and subsequent modifiers. CLI
+// modifiers must form their own list, and must always name a single tool.
+priv fn select_layer(mut tools: Vec<str>, entries: Vec<str>, from_cli: bool) fails { UsageError } {
+    let modifiers = entries.any(modifier)
+    let plain = !entries.all(modifier)
+    if from_cli && modifiers && plain {
+        fail UsageError { message: "--tools: tool names cannot be mixed with +name or -name entries" }
+    }
+    let builtin: Vec<str> = ["read", "bash", "edit", "write", "grep", "find", "ls"]
+    if plain || entries.is_empty() {
+        tools.clear()
+        for pattern in entries {
+            if modifier(pattern) { continue }
+            for name in builtin {
+                if wildcard(pattern, name) && !tools.contains(name) { tools.push(name.clone()) }
+            }
+        }
+    }
+    for entry in entries {
+        if !modifier(entry) { continue }
+        if entry.len() == 1 || entry.contains("*") {
+            fail UsageError { message: "--tools: +name and -name entries take exact tool names, not patterns" }
+        }
+        let name: view str = entry[1..]
+        if from_cli && !builtin.contains(name) {
+            fail UsageError { message: "--tools: unknown tool modifier ${std.text.escape_term_hazards(entry)}" }
+        }
+        if entry.starts_with("+") {
+            if builtin.contains(name) && !tools.contains(name) { tools.push(name.to_owned()) }
+        } else {
+            tools.retain { tool => tool != name }
+        }
+    }
+}
+
+priv fn selected_tools(flags: Flags, cfg: Settings) -> Vec<str> fails { UsageError } {
+    let tools: Vec<str> = ["read", "bash", "edit", "write"]
+    if flags.no_tools || flags.no_builtin {
+        tools.clear()
+    } else {
+        if cfg.user.get_view("defaultTools").is_some() { select_layer(mut tools, string_list(cfg.user, "defaultTools")?, false)? }
+        if cfg.project.get_view("defaultTools").is_some() { select_layer(mut tools, string_list(cfg.project, "defaultTools")?, false)? }
+    }
+    if flags.tools is .Some(entries) { select_layer(mut tools, entries, true)? }
+    for pattern in flags.excluded {
+        tools.retain { name => !wildcard(pattern, name) }
+    }
+    tools
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "picli"
+    version: "0.1.1"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [Dep { name: "piwire", caps: [] }]
+}

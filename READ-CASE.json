@@ -1,0 +1,233 @@
+{
+  "reference": "@earendil-works/pi-coding-agent@1.12.0",
+  "commit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
+  "purpose": "Reduced observations from the real Pi CLI with its own scripted test provider and built-in read tool. Not full JSONL input. Disk IDs are entry ordinals; timings and system prompt contents are omitted.",
+  "provider": {
+    "name": "portfixture",
+    "model": "offline",
+    "tokenSize": {
+      "min": 5,
+      "max": 5
+    },
+    "behavior": "First request: call read on note.txt with ID read-1. Second: return the trimmed text passed back in the tool result."
+  },
+  "prompt": [
+    {
+      "type": "text",
+      "text": "Read note.txt and quote its contents."
+    }
+  ],
+  "fixture": {
+    "path": "note.txt",
+    "content": "The brass key hangs beside the blue door.\n"
+  },
+  "toolResultText": "The brass key hangs beside the blue door.\n",
+  "finalText": "The brass key hangs beside the blue door.",
+  "wire": [
+    {
+      "type": "session",
+      "version": 3
+    },
+    {
+      "type": "agent_start"
+    },
+    {
+      "type": "turn_start"
+    },
+    {
+      "type": "message_start",
+      "role": "system"
+    },
+    {
+      "type": "message_end",
+      "role": "system"
+    },
+    {
+      "type": "message_start",
+      "role": "user"
+    },
+    {
+      "type": "message_end",
+      "role": "user"
+    },
+    {
+      "type": "message_start",
+      "role": "assistant"
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "toolcall_start",
+        "contentIndex": 0,
+        "id": "read-1",
+        "toolName": "read"
+      }
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "toolcall_delta",
+        "contentIndex": 0,
+        "delta": "{\"path\":\"note.txt\"}"
+      }
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "toolcall_end",
+        "contentIndex": 0,
+        "toolCall": {
+          "type": "toolCall",
+          "id": "read-1",
+          "name": "read",
+          "arguments": {
+            "path": "note.txt"
+          }
+        }
+      }
+    },
+    {
+      "type": "message_end",
+      "role": "assistant"
+    },
+    {
+      "type": "tool_execution_start",
+      "toolName": "read",
+      "toolCallId": "read-1",
+      "args": {
+        "path": "note.txt"
+      }
+    },
+    {
+      "type": "tool_execution_end",
+      "toolName": "read",
+      "toolCallId": "read-1",
+      "isError": false
+    },
+    {
+      "type": "message_start",
+      "role": "toolResult"
+    },
+    {
+      "type": "message_end",
+      "role": "toolResult"
+    },
+    {
+      "type": "turn_end",
+      "toolResults": [
+        "read-1"
+      ]
+    },
+    {
+      "type": "turn_start"
+    },
+    {
+      "type": "message_start",
+      "role": "assistant"
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "text_start",
+        "contentIndex": 0
+      }
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "text_delta",
+        "contentIndex": 0,
+        "delta": "The brass key hangs "
+      }
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "text_delta",
+        "contentIndex": 0,
+        "delta": "beside the blue door"
+      }
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "text_delta",
+        "contentIndex": 0,
+        "delta": "."
+      }
+    },
+    {
+      "type": "message_update",
+      "update": {
+        "type": "text_end",
+        "contentIndex": 0,
+        "content": "The brass key hangs beside the blue door."
+      }
+    },
+    {
+      "type": "message_end",
+      "role": "assistant"
+    },
+    {
+      "type": "turn_end",
+      "toolResults": []
+    },
+    {
+      "type": "agent_end",
+      "willRetry": false
+    },
+    {
+      "type": "agent_settled",
+      "aborted": false
+    }
+  ],
+  "disk": [
+    {
+      "type": "session",
+      "version": 3
+    },
+    {
+      "type": "model_change",
+      "model": "offline",
+      "provider": "portfixture",
+      "entry": 1,
+      "parent": null
+    },
+    {
+      "type": "thinking_level_change",
+      "thinkingLevel": "off",
+      "entry": 2,
+      "parent": 1
+    },
+    {
+      "type": "message",
+      "role": "system",
+      "entry": 3,
+      "parent": 2
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "entry": 4,
+      "parent": 3
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "entry": 5,
+      "parent": 4
+    },
+    {
+      "type": "message",
+      "role": "toolResult",
+      "entry": 6,
+      "parent": 5
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "entry": 7,
+      "parent": 6
+    }
+  ]
+}

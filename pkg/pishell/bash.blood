@@ -1,0 +1,222 @@
+namespace pishell
+
+/// User-issued Bash commands return data, not a tool's decorated transcript.
+/// A nonzero exit is still a completed command. -1 means there was no exit
+/// code: see cancelled or error. A spill failure alone does not fail Bash.
+pub struct Outcome {
+    pub text: str
+    pub exit_code: i32
+    pub cancelled: bool
+    pub truncated: bool
+    pub full_path: str
+    pub error: str
+    pub full_output_error: str = ""
+}
+
+// Keep just over a byte window. The extra line boundary information is needed
+// even when a single logical line is much larger than the window (Pi #12062).
+priv struct Tail {
+    text: str = ""
+    total_bytes: u64 = 0
+    complete_lines: u64 = 0
+    line_bytes: u64 = 0
+    line_has_text: bool = false
+    last_nonempty: u64 = 0
+}
+
+priv fn append_text(mut tail: Tail, chunk: str, update: str -> ()) {
+    if chunk.is_empty() { return }
+    tail.total_bytes += chunk.len()
+    let at: u64 = 0
+    while at < chunk.len() {
+        let lf = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        tail.line_bytes += lf - at
+        if !tail.line_has_text && !chunk[at..lf].trim_view().is_empty() { tail.line_has_text = true }
+        if lf == chunk.len() { break }
+        if tail.line_has_text { tail.last_nonempty = tail.line_bytes }
+        tail.complete_lines += 1
+        tail.line_bytes = 0
+        tail.line_has_text = false
+        at = lf + 1
+    }
+    tail.text.push(chunk)
+    if tail.text.len() > MAX_BYTES * 2 {
+        let from = tail.text.floor_char_boundary(tail.text.len() - MAX_BYTES - 2)
+        tail.text = tail.text[from..].clone()
+    }
+    update(chunk)
+}
+
+priv fn format_size(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let size = ""
+    if n < 1024 * 1024 {
+        std.text.push_f64(mut size, n.to_f64() / 1024.0, 1)
+        return "${size}KB"
+    }
+    std.text.push_f64(mut size, n.to_f64() / 1048576.0, 1)
+    "${size}MB"
+}
+
+priv fn truncation(content: str, cause: str, total_lines: u64, total_bytes: u64, output_lines: u64, partial: bool, max_lines: u64) -> str {
+    let json = "{\"content\":${piwire.quote(content)},\"truncated\":true,\"truncatedBy\":\"$cause\""
+    json.push(",\"totalLines\":$total_lines,\"totalBytes\":$total_bytes,\"outputLines\":$output_lines,\"outputBytes\":${content.len()}")
+    json.push(",\"lastLinePartial\":$partial,\"firstLineExceedsLimit\":${output_lines == 0},\"maxLines\":$max_lines,\"maxBytes\":$MAX_BYTES}")
+    json
+}
+
+priv fn line_count(tail: Tail) -> u64 {
+    tail.complete_lines + (if tail.line_bytes > 0 { 1 } else { 0 })
+}
+
+priv fn truncated(tail: Tail) -> bool {
+    tail.total_bytes > MAX_BYTES || line_count(tail) > MAX_LINES
+}
+
+priv struct Snapshot {
+    text: str
+    lines: u64
+    partial: bool = false
+}
+
+priv fn display_tail(tail: Tail) -> Snapshot {
+    if !truncated(tail) {
+        return Snapshot { text: tail.text.clone(), lines: line_count(tail) }
+    }
+    // A terminating newline is not another empty line. Keep whole lines unless
+    // that would lose the only nonblank tail of an overlong line (#12350).
+    let s: view str = tail.text
+    let end = if s.ends_with("\n") { s.len() - 1 } else { s.len() }
+    let start: u64 = if end > MAX_BYTES { end - MAX_BYTES } else { 0 }
+    let partial = false
+    if start > 0 && s.byte(start - 1) != '\n' {
+        let lf = std.bytes.find_byte(s, start, end, '\n')
+        if lf == end || s[lf + 1..end].trim().is_empty() {
+            while start < end && !s.is_char_boundary(start) { start += 1 }
+            partial = true
+        } else {
+            start = lf + 1
+        }
+    }
+    let count: u64 = 1
+    let i = end
+    while i > start {
+        i -= 1
+        if s.byte(i) != '\n' { continue }
+        if count == MAX_LINES {
+            start = i + 1
+            partial = false
+            break
+        }
+        count += 1
+    }
+    Snapshot { text: s[start..end].clone(), lines: count, partial }
+}
+
+priv fn tool_output(tail: Tail, saved: SavedOutput) -> piwire.ToolResult {
+    let Snapshot { text, lines: count, partial } = display_tail(tail)
+    if !truncated(tail) { return piwire.ToolResult { text } }
+    let total = line_count(tail)
+    let first = total - count + 1
+    let cause = if count >= MAX_LINES { "lines" } else { "bytes" }
+    let info = truncation(text, cause, total, tail.total_bytes, count, partial, MAX_LINES)
+    let details = if saved.path.is_empty() {
+        "{\"truncation\":$info,\"fullOutputError\":${piwire.quote(saved.error)}}"
+    } else {
+        "{\"truncation\":$info,\"fullOutputPath\":${piwire.quote(saved.path)}}"
+    }
+    if partial {
+        let line_size = if tail.line_has_text { tail.line_bytes } else { tail.last_nonempty }
+        text.push("\n\n[Showing last ${format_size(text.len())} of line $first (line is ${format_size(line_size)}). ")
+    } else {
+        text.push("\n\n[Showing lines $first-$total of $total")
+        if cause == "bytes" { text.push(" (${format_size(MAX_BYTES)} limit)") }
+        text.push(". ")
+    }
+    if saved.path.is_empty() { text.push("Could not save the full output: ${saved.error}]") }
+    else { text.push("Full output: ${saved.path}]") }
+    piwire.ToolResult { text, details }
+}
+
+priv struct Capture {
+    tail: Tail = Tail {}
+    done: Completion
+    saved: SavedOutput = SavedOutput {}
+}
+
+priv fn batch(mut tail: Tail, mut spill: Spill, scratch: str, user: bool, mut escape: Escape, bytes: [u8], update: str -> ()) needs { std.sys.Fs } {
+    let decoded = std.text.from_utf8_lossy(bytes)
+    if user {
+        let text = sanitize(mut escape, decoded)
+        append_text(mut tail, text, update)
+        retain(mut spill, scratch, truncated(tail), text)
+    } else {
+        append_text(mut tail, decoded, update)
+        retain(mut spill, scratch, truncated(tail), bytes)
+    }
+}
+
+priv fn capture(command: str, cwd: str, scratch: str, seconds: f64, user: bool, cancelled: () -> bool, update: str -> ()) -> Capture needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if command.contains("\0") || cwd.contains("\0") {
+        return Capture { done: Completion { error: "NUL in command or working directory" } }
+    }
+    if cancelled() { return Capture { done: Completion { error: "Command aborted", aborted: true } } }
+    let dir = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd)) catch {
+        e => return Capture { done: Completion { error: "Working directory does not exist: $cwd\nCannot execute bash commands. $e" } }
+    }
+    if !(dir.kind is .Dir) {
+        return Capture { done: Completion { error: "Not a directory: $cwd" } }
+    }
+    let cmd = std.sys.command("bash")
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.args = ["--noprofile", "--norc", "-c", "--", command.clone()]
+    cmd.stderr = .MergeStdout
+    let tail = Tail {}
+    let spill = Spill {}
+    let escape = Escape.Text
+    let pending = std.bytes.Bytes.new()
+    let next_update: u64 = 0
+    let done = execute_stream(cmd, seconds, cancelled) { bytes, elapsed, final =>
+        pending.push_bytes(bytes)
+        // The first complete scalar goes out immediately. Batch subsequent
+        // UTF-8 deltas for up to 100ms, flushing sooner to bound memory.
+        if !pending.is_empty() && (final || elapsed >= next_update || pending.len() >= 16384) {
+            let end = if final { pending.len() } else { std.bytes.utf8_safe_prefix_len(pending, pending.len()) }
+            if end > 0 {
+                batch(mut tail, mut spill, scratch, user, mut escape, pending.view_range(0, end), update)
+                pending.consume(end)
+                next_update = elapsed.saturating_add(100_000_000)
+            }
+        }
+        true
+    }
+    let saved = finish_spill(move spill)
+    Capture { tail, done, saved }
+}
+
+/// Run a user command without a tool timeout; stream sanitized output deltas.
+pub fn bash(command: str, cwd: str, scratch: str, cancelled: () -> bool, update: str -> ()) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Capture { tail, done, saved } = capture(command, cwd, scratch, 0.0, true, cancelled, update)
+    Outcome {
+        text: display_tail(tail).text
+        exit_code: if done.error.is_empty() { done.code.to_i32() } else { -1 }
+        cancelled: done.aborted
+        truncated: truncated(tail)
+        full_path: saved.path
+        error: if done.aborted { "" } else { done.error }
+        full_output_error: saved.error
+    }
+}
+
+priv fn run_bash(args: Arguments, cwd: str, scratch: str, cancelled: () -> bool, update: str -> ()) -> piwire.ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let Capture { tail, done, saved } = capture(args.command, cwd, scratch, args.timeout, false, cancelled, update)
+    let result = tool_output(tail, saved)
+    if result.text.is_empty() && done.error.is_empty() { result.text = "(no output)" }
+    if done.code == 0 && done.error.is_empty() { return result }
+    let status = if done.error.is_empty() { "Command exited with code ${done.code}" } else { done.error }
+    if !result.text.is_empty() { result.text.push("\n\n") }
+    result.text.push(status)
+    let failed = piwire.tool_error(result.text)
+    failed.details = result.details
+    failed
+}

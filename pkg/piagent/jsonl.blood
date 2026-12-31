@@ -1,0 +1,35 @@
+// packages/coding-agent/src/modes/rpc/jsonl.ts. Wait for LF before decoding UTF-8.
+namespace piagent
+
+pub struct Framer {
+    pub limit: u64 = 16777216
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv discarded: bool = false
+}
+
+pub fn Framer.new() -> Framer { Framer {} }
+
+// Empty records report a parse error at the protocol layer. Never reparse the tail of a bad record.
+priv fn Framer.complete(mut f: Framer) -> str {
+    let size = f.pending.len()
+    if size > 0 && f.pending.view_of()[size - 1] == 13 { f.pending.truncate(size - 1) }
+    let s = if f.discarded { "" } else { f.pending.to_str() ?? "" }
+    f.pending.clear()
+    f.discarded = false
+    s
+}
+
+pub fn Framer.feed(mut f: Framer, data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in data {
+        if b == 10 { out.push(f.complete()) }
+        else if f.pending.len() >= f.limit { f.discarded = true }
+        else { f.pending.push_byte(b) }
+    }
+    out
+}
+
+pub fn Framer.finish(mut f: Framer) -> Vec<str> {
+    if f.pending.len() > 0 || f.discarded { return [f.complete()] }
+    []
+}

@@ -1,0 +1,19 @@
+namespace pifiles
+
+test "nonempty space folds to a zero-width match at offset zero in a short line" {
+    provide { std.sys.MemFs } {
+        let c = piwire.Call { name: "edit", id: "e", args: r#"{"path":"f","edits":[{"oldText":" ","newText":"X"}]}"# }
+        for base in ["a", "💡", "a\n", "\n"] {
+            std.sys.write_text("f", base)?
+            let result = run(c, ".", { => false }, { _ => () })
+            assert !result.is_error
+            assert std.sys.Fs.read_text("f")? == "X$base"
+        }
+        for base in ["", "abc", "💡a"] {
+            std.sys.write_text("f", base)?
+            let result = run(c, ".", { => false }, { _ => () })
+            assert result.is_error
+            assert std.sys.Fs.read_text("f")? == base
+        }
+    }
+}

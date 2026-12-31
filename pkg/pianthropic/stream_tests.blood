@@ -1,0 +1,181 @@
+namespace pianthropic
+
+priv const START: str = r#"{"type":"message_start","message":{"id":"msg_test","usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":2}}}}"#
+priv const END: str = r#"{"type":"message_stop"}"#
+priv const TEXT: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}"#
+priv const TOOL: str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"ls","input":{}}}"#
+priv const TOOL2: str = r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"b","name":"read","input":{}}}"#
+priv const STOP0: str = r#"{"type":"content_block_stop","index":0}"#
+priv const STOP1: str = r#"{"type":"content_block_stop","index":1}"#
+priv const STOP2: str = r#"{"type":"content_block_stop","index":2}"#
+
+priv fn reason(s: str) -> str {
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":${piwire.quote(s)}}}"
+}
+
+priv fn fragment(i: u64, part: str) -> str {
+    "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${piwire.quote(part)}}}"
+}
+
+priv fn frame(data: str) -> str { "event: ${piwire.field(data, "type")}\r\ndata: $data" }
+
+// Split at every possible byte, including multibyte code points and CRLF.
+// The last record has neither a blank line nor a final newline.
+priv fn replay(events: Vec<str>, mut seen: Vec<str>) -> piwire.Answer {
+    let stream = Stream {}
+    let decoder = piai.Sse.new()
+    let lines: Vec<str> = [": comment", "event: ping\ndata: {}", "event: future_event\ndata: not-json"]
+    for event in events { lines.push(frame(event)) }
+    let bytes = std.bytes.of_str(std.text.join(lines, "\r\n\r\n"))
+    for i in 0..bytes.len() {
+        let more = feed(mut stream, mut decoder, bytes[i..i + 1], i + 1 == bytes.len(), { => false }) { e => seen.push(e.clone()) }
+        if !more { break }
+    }
+    finish(stream, piai.Response {}, { => false }) { e => seen.push(e.clone()) }
+}
+
+priv fn names(seen: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in seen { names.push(piwire.field(e, "type")) }
+    names
+}
+
+test "anthropic stream: initial text, split UTF-8, per-block events, cumulative usage, no partial wrapper" {
+    let seen: Vec<str> = []
+    let out = replay([
+        START, TEXT,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" λ 😃\n"}}"#, STOP0,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"again"}}"#, STOP2,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":7,"cache_read_input_tokens":6,"output_tokens_details":{"thinking_tokens":4}}}"#,
+        END
+    ], mut seen)
+    assert out.stop == "stop" && out.text == "hi λ 😃\nagain" && out.error.is_empty()
+    assert out.content == piwire.array([piwire.text_block("hi λ 😃\n"), piwire.text_block("again")])
+    assert names(seen) == ["text_start", "text_delta", "text_delta", "text_end", "text_start", "text_delta", "text_end"]
+    assert piwire.field(seen[1], "delta") == "hi" && piwire.field(seen[3], "content") == "hi λ 😃\n"
+    assert piwire.raw(seen[5], "contentIndex") == "1" && piwire.field(seen[6], "content") == "again"
+    for event in seen { assert piwire.raw(event, "partial").is_empty() }
+    assert piwire.raw(out.usage, "input") == "12" && piwire.raw(out.usage, "output") == "7"
+    assert piwire.raw(out.usage, "cacheRead") == "6" && piwire.raw(out.usage, "cacheWrite") == "3"
+    assert piwire.raw(out.usage, "cacheWrite1h") == "2" && piwire.raw(out.usage, "reasoning") == "4"
+    assert piwire.raw(out.usage, "totalTokens") == "28" && piwire.raw(piwire.raw(out.usage, "cost"), "total") == "0"
+}
+
+test "anthropic stream: signed and redacted thinking, opaque fields stay off the event stream" {
+    let seen: Vec<str> = []
+    let out = replay([
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"plan","signature":"opaque-"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" now"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tail"}}"#, STOP0,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque-redacted"}}"#, STOP1,
+        reason("end_turn"), END
+    ], mut seen)
+    assert out.stop == "stop" && out.text.is_empty() && out.thinking.contains("plan now")
+    let blocks = piwire.vector(out.content)
+    assert blocks.len() == 2 && piwire.field(blocks[0], "thinkingSignature") == "opaque-tail"
+    assert piwire.flag(blocks[1], "redacted") && piwire.field(blocks[1], "thinking") == "[Reasoning redacted]"
+    assert piwire.field(blocks[1], "thinkingSignature") == "opaque-redacted"
+    assert !piwire.array(seen).contains("opaque") && !piwire.array(seen).contains("tail")
+    assert names(seen).contains("thinking_start") && names(seen).contains("thinking_delta") && names(seen).contains("thinking_end")
+    assert piwire.raw(out.usage, "output") == "1" && piwire.raw(out.usage, "totalTokens") == "21"
+}
+
+test "anthropic stream: independent tool indexes and complete input objects, deferred commit in start order" {
+    let seen: Vec<str> = []
+    let out = replay([
+        START, TEXT, STOP0, TOOL, TOOL2, fragment(2, "{\"path\":\"a"), fragment(1, "{}"), fragment(2, ".txt\"}"), STOP2, STOP1,
+        r#"{"type":"content_block_start","index":5,"content_block":{"type":"tool_use","name":"read","id":"c","input":{"path":"b"}}}"#,
+        r#"{"type":"content_block_stop","index":5}"#, reason("tool_use"), END
+    ], mut seen)
+    assert out.stop == "toolUse" && out.calls.len() == 3 && out.error.is_empty()
+    assert out.text == "hi" && out.calls[0].id == "a" && out.calls[0].name == "ls" && out.calls[0].args == "{}"
+    assert out.calls[1].id == "b" && out.calls[1].args == r#"{"path":"a.txt"}"#
+    assert out.calls[2].id == "c" && out.calls[2].args == r#"{"path":"b"}"#
+    let blocks = piwire.vector(out.content)
+    assert blocks.len() == 4 && piwire.field(blocks[0], "type") == "text" && blocks[2] == piwire.call_json(out.calls[1])
+    assert names(seen) == ["text_start", "text_delta", "text_end", "toolcall_start", "toolcall_start", "toolcall_delta", "toolcall_delta", "toolcall_delta", "toolcall_start", "toolcall_end", "toolcall_end", "toolcall_end"]
+    assert piwire.field(seen[4], "id") == "b" && piwire.field(seen[4], "toolName") == "read"
+    assert piwire.raw(seen[5], "contentIndex") == "2" && piwire.field(seen[5], "delta") == "{\"path\":\"a"
+    assert piwire.raw(seen[10], "toolCall") == blocks[2] && piwire.raw(seen[11], "contentIndex") == "3"
+}
+
+test "anthropic stream: missing, malformed, ambiguous or truncated tools never finalize any sibling" {
+    let seen: Vec<str> = []
+    for bad in ["", "{", "null", "[]", "{}garbage", r#"{"path":"a","path":"b"}"#, r#"{"a":{"x":1,"\u0078":2}}"#, r#"{"path":"\ud800"}"#] {
+        let out = replay([START, TOOL, STOP1, TOOL2, fragment(2, bad), STOP2, reason("tool_use"), END], mut seen)
+        assert out.stop == "error" && out.calls.is_empty() && !out.content.contains("toolCall")
+    }
+    let truncated = replay([START, TEXT, STOP0, TOOL, STOP1, TOOL2, fragment(2, "{"), STOP2, reason("max_tokens"), END], mut seen)
+    assert truncated.stop == "length" && truncated.text == "hi" && truncated.calls.is_empty() && !truncated.content.contains("toolCall")
+    let early = replay([START, TOOL, STOP1, reason("tool_use")], mut seen)
+    assert early.stop == "error" && early.error.contains("message_stop") && early.calls.is_empty()
+    let unclosed = replay([START, TOOL, reason("tool_use"), END], mut seen)
+    assert unclosed.stop == "error" && unclosed.calls.is_empty()
+    let duplicate = replay([START, TOOL, STOP1, r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"a","name":"read","input":{}}}"#, STOP2, reason("tool_use"), END], mut seen)
+    assert duplicate.stop == "error" && duplicate.calls.is_empty()
+    let missing = replay([START, reason("tool_use"), END], mut seen)
+    assert missing.stop == "error" && missing.calls.is_empty()
+    assert !names(seen).contains("toolcall_end")
+}
+
+test "anthropic stream: stop reason, framing and provider errors are redacted values" {
+    let seen: Vec<str> = []
+    for good in ["pause_turn", "stop_sequence"] {
+        assert replay([START, TEXT, STOP0, reason(good), END], mut seen).stop == "stop"
+    }
+    for bad in ["refusal", "sensitive", "schema_enforcement_failed", "private-unknown", ""] {
+        let out = replay([START, reason(bad), END], mut seen)
+        assert out.stop == "error" && !out.error.is_empty() && !out.error.contains("private")
+    }
+    let invalid: Vec<Vec<str>> = [
+        [END], [START, END], [START, START], [START, STOP0], [START, TEXT, TEXT],
+        [START, TEXT, fragment(0, "{}")], [START, TOOL, STOP1, reason("end_turn"), END]
+    ]
+    for events in invalid {
+        let out = replay(events, mut seen)
+        assert out.stop == "error" && out.calls.is_empty()
+    }
+    for bad in ["event: error\ndata: private-echo\n\n", "event: message_start\ndata: {private-echo\n\n", "data: {\"type\":\"error\",\"error\":\"private-echo\"}\n\n"] {
+        let stream = Stream {}
+        let decoder = piai.Sse.new()
+        assert !feed(mut stream, mut decoder, bad, true, { => false }, { _ => () })
+        let out = finish(stream, piai.Response {}, { => false }, { _ => () })
+        assert out.stop == "error" && !out.error.is_empty() && !out.error.contains("private-echo")
+    }
+}
+
+test "anthropic stream: cancellation between records and I/O failure preserve partial text but never tools" {
+    let stream = Stream {}
+    let decoder = piai.Sse.new()
+    let seen: Vec<str> = []
+    let data = std.text.join([frame(START), frame(TEXT), frame(STOP0), frame(TOOL), frame(STOP1), frame(reason("tool_use")), frame(END)], "\n\n")
+    let _ = feed(mut stream, mut decoder, data, true, { => false }) { e => seen.push(e.clone()) }
+    assert !names(seen).contains("toolcall_end")
+    let abort = finish(stream, piai.Response {}, { => true }) { e => seen.push(e.clone()) }
+    let fail_io = finish(stream, piai.Response { error: "Provider connection failed" }, { => false }) { e => seen.push(e.clone()) }
+    assert abort.stop == "aborted" && abort.text == "hi" && abort.calls.is_empty()
+    assert fail_io.stop == "error" && fail_io.text == "hi" && fail_io.calls.is_empty()
+    assert !names(seen).contains("toolcall_end")
+    let cut = Stream {}
+    let decoder2 = piai.Sse.new()
+    let checks: u64 = 0
+    let stopped = feed(mut cut, mut decoder2, data, true, { =>
+        checks += 1
+        checks >= 3
+    }, { _ => () })
+    assert !stopped
+    let out = finish(cut, piai.Response {}, { => false }, { _ => () })
+    assert out.stop == "aborted" && out.calls.is_empty()
+}
+
+test "anthropic stream: usage cannot overflow and a size limit stops accumulation" {
+    let seen: Vec<str> = []
+    let out = replay([START, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":18446744073709551615}}"#, END], mut seen)
+    assert out.stop == "stop" && piwire.raw(out.usage, "totalTokens") == "18446744073709551615"
+    let stream = Stream { received: 67_108_864 }
+    let decoder = piai.Sse.new()
+    assert !feed(mut stream, mut decoder, "x", false, { => false }, { _ => () })
+    assert !stream.error.is_empty()
+}

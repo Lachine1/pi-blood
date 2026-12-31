@@ -1,0 +1,84 @@
+// Offline test adapter for Pi's providers/faux.ts. Script inputs, never terminal output snapshots.
+namespace piagent
+
+// The reference fixture sets tokenSize to five. Count UTF-16 code units as JS does,
+// but avoid emitting half of a surrogate pair to a UTF-8 sink.
+priv fn chunks(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    let units: u64 = 0
+    for ch in value.chars() {
+        let n: u32 = ch
+        let cost: u64 = if n > 65535 { 2 } else { 1 }
+        if units + cost > 20 {
+            out.push(value[start..at].clone())
+            start = at
+            units = 0
+        }
+        units += cost
+        at += if n < 128 { 1 } else if n < 2048 { 2 } else if n < 65536 { 3 } else { 4 }
+    }
+    out.push(value[start..at].clone())
+    out
+}
+
+priv fn emit_faux(answer: piwire.Answer, emit: str -> ()) {
+    let index: u64 = 0
+    if !answer.text.is_empty() || answer.calls.is_empty() {
+        emit(r#"{"type":"text_start","contentIndex":0}"#)
+        for part in chunks(answer.text) {
+            emit("{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":${piwire.quote(part)}}")
+        }
+        emit("{\"type\":\"text_end\",\"contentIndex\":0,\"content\":${piwire.quote(answer.text)}}")
+        index += 1
+    }
+    for call in answer.calls {
+        let slot = "\"contentIndex\":$index"
+        emit("{\"type\":\"toolcall_start\",$slot,\"id\":${piwire.quote(call.id)},\"toolName\":${piwire.quote(call.name)}}")
+        for part in chunks(call.args) {
+            emit("{\"type\":\"toolcall_delta\",$slot,\"delta\":${piwire.quote(part)}}")
+        }
+        emit("{\"type\":\"toolcall_end\",$slot,\"toolCall\":${piwire.call_json(call)}}")
+        index += 1
+    }
+}
+
+priv fn echo_result(messages: Vec<str>) -> piwire.Answer {
+    if messages.is_empty() { return piwire.failure("Missing tool result") }
+    let message = messages[messages.len() - 1]
+    if piwire.role(message) != .ToolResult { return piwire.failure("Expected a tool result") }
+    if piwire.flag(message, "isError") { return piwire.failure(piwire.text(message)) }
+    piwire.Answer { text: piwire.text(message).trim() }
+}
+
+priv fn response(messages: Vec<str>, script: str) -> piwire.Answer {
+    if script.is_empty() {
+        if !messages.is_empty() && piwire.role(messages[messages.len() - 1]) == .ToolResult {
+            return echo_result(messages)
+        }
+        let read = piwire.Call { id: "read-1", name: "read", args: r#"{"path":"note.txt"}"# }
+        return piwire.Answer { calls: [read], stop: "toolUse" }
+    }
+    let obj = std.json.Value.parse(script) ?? .Null
+    if !obj.is_object() { return piwire.failure("Invalid scripted provider response") }
+    if piwire.flag(script, "echoResult") { return echo_result(messages) }
+    let calls: Vec<piwire.Call> = []
+    for item in piwire.vector(piwire.raw(script, "calls")) {
+        let name = piwire.field(item, "name")
+        let given = piwire.field(item, "id")
+        let id = if given.is_empty() { "call-${calls.len()}" } else { given }
+        let args = piwire.raw(item, "arguments")
+        if name.is_empty() || args.is_empty() { return piwire.failure("Incomplete tool call in script") }
+        calls.push(piwire.Call { id, name, args })
+    }
+    let stop = piwire.field(script, "stopReason")
+    if stop.is_empty() { stop = if calls.is_empty() { "stop" } else { "toolUse" } }
+    piwire.Answer { text: piwire.field(script, "text"), calls, stop, error: piwire.field(script, "errorMessage") }
+}
+
+pub fn faux(messages: Vec<str>, script: str, emit: str -> ()) -> piwire.Answer {
+    let answer = response(messages, script)
+    if answer.stop != "error" && answer.stop != "aborted" { emit_faux(answer, emit) }
+    answer
+}

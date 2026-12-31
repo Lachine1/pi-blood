@@ -1,0 +1,65 @@
+namespace pistore
+
+priv fn apply_sections(mut sections: Map<str, std.json.Value>, patch: std.json.Value) {
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let value = values.get(i)
+            if value.is_null() {
+                let _ = sections.shift_remove(key)
+            } else {
+                sections.insert(key.clone(), value.clone())
+            }
+        }
+    }
+}
+
+priv fn apply_tools(mut tools: Map<str, std.json.Value>, patch: std.json.Value, remove: bool) {
+    if patch.is_array() {
+        for i in 0..patch.len() {
+            if patch.at_view(i) is .Some(tool) {
+                let key = field(tool, "name")
+                if key == "" { continue }
+                if remove {
+                    let _ = tools.shift_remove(key)
+                } else {
+                    tools.insert(key, tool.to_owned())
+                }
+            }
+        }
+    }
+}
+
+// Compaction replaces *all* earlier system patches, including those in the retained range.
+priv fn system_checkpoint(messages: Vec<str>, stamp: str) -> std.json.Value {
+    let content: Vec<str> = []
+    let sections: Map<str, std.json.Value> = []
+    let tools: Map<str, std.json.Value> = []
+    let found = false
+    for line in messages {
+        if (std.json.Cursor.new(line).str_or("role", "") ?? "") != "system" { continue }
+        found = true
+        let message = std.json.Value.parse(line) ?? .Null
+        let text = piwire.text(line)
+        if text != "" { content.push(text) }
+        apply_sections(mut sections, member(message, "sections"))
+        apply_tools(mut tools, member(message, "toolsRemoved"), true)
+        apply_tools(mut tools, member(message, "toolsAdded"), false)
+    }
+    if !found { return .Null }
+    let result = object()
+    put(mut result, "role", .Str("system"))
+    put(mut result, "content", .Str(std.text.join(content, "\n\n")))
+    if sections.len() > 0 {
+        let all = std.json.object()
+        sections.for_each { name, value => all.push(name, value) }
+        put(mut result, "sections", all.finish())
+    }
+    if tools.len() > 0 {
+        let items: buf<std.json.Value> = std.buf.new()
+        for tool in tools.values_view() { items.push(tool.clone()) }
+        put(mut result, "toolsAdded", .List(items))
+    }
+    put(mut result, "timestamp", epoch_ms(stamp))
+    result
+}

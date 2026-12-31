@@ -1,0 +1,38 @@
+namespace piresponses
+
+// Check cancellation from an actual end-event consumer, not an initially aborted request.
+@timeout(ms: 8000)
+test "Responses must not announce sibling tools after the consumer cancels on toolcall_end" {
+    provide { piai.Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = piwire.Request { api: "openai-responses", model: "mini", base_url: "http://127.0.0.1:$port/v1", retries: 0, timeout_ms: 2000, messages: [r#"{"role":"user","content":"hi"}"#] }
+        let second = r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"ls","arguments":"{}","status":"completed"}}"#
+        let data = "data: $END_CALL\n\ndata: $second\n\ndata: $COMPLETED\n\n"
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${data.len()}\r\nConnection: close\r\n\r\n$data"
+        let seen = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move seen) }
+        scope {
+            let task = fork {
+                let calls: u64 = 0
+                let answer = complete(req, { => seen.load(.Acquire) }) { event =>
+                    if piwire.field(event, "type") == "toolcall_end" {
+                        calls += 1
+                        seen.store(true, .Release)
+                    }
+                }
+                (calls, answer)
+            }
+            let fd = std.sys.Net.accept(listener) catch { e => { std.tasks.Task.cancel(move task); fail e } }
+            defer std.sys.Net.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv_upto(fd, mut buf, 16384)
+            let sent = try std.sys.Net.send(fd, response)
+            let outcome = std.tasks.Task.join_ok(move task)
+            assert sent.is_ok() && seen.load(.Acquire)
+            assert outcome.0 == 1
+            assert outcome.1.stop == "aborted" && outcome.1.calls.is_empty()
+        }
+    }
+}

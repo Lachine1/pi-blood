@@ -1,0 +1,76 @@
+namespace picli
+
+pub fn help() -> str {
+    """
+    Usage: pi-blood [options] [--] [@file ...] [prompt ...]
+
+      pi-blood -p @log.txt 'Explain this error'
+      pi-blood --mode json --tools read,grep,find,ls 'Review this project'
+      pi-blood --model openai/gpt-4o-mini --no-session -p -- '- summarize'
+
+    Input and output
+      -p, --print                    Process each positional prompt in order and exit
+          --mode text|json|rpc       Text (default), JSON events or JSONL RPC
+          --tui-mode fullscreen|regular
+          --use-theme light|dark     Select a built-in theme (default: dark)
+          --verbose                 Show startup help and resource details even when quiet
+          --                         End options; @file prepends text to the first prompt
+      -h, --help                     Show this help
+      -v, --version                  Show version
+
+    Model
+          --model [provider/]id[:level]    Choose a model (or set PI_MODEL / OPENAI_MODEL)
+          --provider NAME            Limit --model to a provider
+          --models PATTERNS          Comma-separated model IDs or * patterns
+          --list-models [SEARCH]     List local models without connecting
+          --thinking LEVEL           off, minimal, low, medium, high, xhigh, max
+          --base-url URL             Override the API root; a new root does not inherit keys
+          --api NAME                 openai-completions, openai-responses or anthropic-messages
+          --api-key KEY              Override the provider key. Prefer environment variables
+                                     to avoid exposing a key in shell history.
+          --max-turns N              Limit the number of model turns
+          --max-tokens N             Set the output token limit
+          --timeout-ms N             Set the request timeout in milliseconds
+          --retries N                Retry limit (0 disables retries)
+          --offline                  Skip startup network activity (PI_OFFLINE=1);
+                                     a normal model still needs its endpoint.
+          --fixture PATH             Read scripted responses for portfixture/offline
+
+    Sessions
+      -c, --continue                 Continue the latest session for this directory
+      -r, --resume                   Resume an existing session
+          --session PATH|ID          Open a session by path or ID prefix
+          --session-id ID            Open or create a session with this exact ID
+          --fork PATH|ID             Fork the selected session into this directory
+      -n, --name TEXT                Set the session display name
+          --no-session               Keep history in memory only
+          --session-dir DIR          Override PI_CODING_AGENT_SESSION_DIR and sessionDir
+          --agent-dir DIR            Override PI_CODING_AGENT_DIR (~/.pi-blood/agent)
+
+    Tools and instructions
+      -t, --tools LIST               Default: read,bash,edit,write. Also: grep,find,ls.
+                                     Use * patterns or modify defaults with +ls,-bash.
+     -xt, --exclude-tools LIST       Remove names or * patterns after selection
+     -nt, --no-tools                 Start with no tools
+    -nbt, --no-builtin-tools         Start with no built-in tools
+      -a, --approve                  Trust project settings and resources for this run
+     -na, --no-approve               Ignore project settings and resources
+          --system-prompt TEXT|FILE  Replace the system prompt
+          --append-system-prompt TEXT|FILE   Append instructions (repeatable)
+     -nc, --no-context-files         Skip AGENTS.md and CLAUDE.md instructions
+          --skill PATH               Add a skill file or directory (/skill:name)
+          --prompt-template PATH     Add a Markdown file or directory (/name)
+     -ns, --no-skills                Skip skill discovery
+     -np, --no-prompt-templates      Skip template discovery
+      -e, --extension PATH           Run a trusted TS or MJS extension (Node 22.24+)
+     -ne, --no-extensions            Disable discovery; explicit -e paths still run
+          --no-mcp                   Disable MCP
+          --no-themes                No custom theme files are loaded in this build
+
+    Set OPENAI_BASE_URL and OPENAI_API_KEY for OpenAI (default: openai-completions).
+    For --provider anthropic --model ID, use ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY.
+    Set PI_BLOOD_MCP_CONFIG to a trusted absolute JSON file to opt into stdio MCP.
+    Configure other endpoints in models.json under the agent directory. For the isolated
+    read test, select --model portfixture/offline; --offline by itself never selects it.
+    """
+}

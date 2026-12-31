@@ -1,0 +1,112 @@
+namespace piresponses
+
+// Output indexes belong to the provider. Pi content indexes are dense and
+// assigned on first appearance, including for interleaved parallel calls.
+@derive(Copy, Eq)
+priv enum Kind { Text, Thinking, Tool }
+
+priv struct Block {
+    kind: Kind
+    index: u64
+    id: str
+    call_id: str = ""
+    name: str = ""
+    scope: str = ""
+    value: str = ""
+    signature: str = ""
+    phase: str = ""
+    sealed: bool = false
+    ended: bool = false
+    incomplete: bool = false
+}
+
+priv struct Stream {
+    blocks: Vec<Block> = []
+    response_id: str = ""
+    usage: str = piwire.EMPTY_USAGE
+    stop: str = ""
+    error: str = ""
+    done: bool = false
+    received: u64 = 0
+}
+
+priv fn observe_response(mut s: Stream, r: std.json.DocNode) -> bool {
+    if !r.is_object() || present(r, "error") { return false }
+    let id = field(r, "id")
+    if id.is_empty() { return r.get("id").is_none() }
+    if s.response_id.is_empty() { s.response_id = id.clone() }
+    id == s.response_id
+}
+
+priv fn dispatch(mut s: Stream, ty: str, event: std.json.DocNode, emit: str -> ()) -> bool {
+    if !s.stop.is_empty() || present(event, "error") { return false }
+    match ty {
+        "response.created" | "response.in_progress" | "response.queued" => {
+            let .Some(r) = event.get("response") else { return false }
+            let status = field(r, "status")
+            if r.get("status").is_some() && status != "in_progress" && status != "queued" { return false }
+            observe_response(mut s, r)
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            let .Some(index) = number(event, "output_index") else { return false }
+            let .Some(item) = event.get("item") else { return false }
+            output_item(mut s, index, item, ty == "response.output_item.done", emit)
+        }
+        "response.output_text.delta" | "response.refusal.delta" | "response.output_text.done" | "response.refusal.done" =>
+            fragment(mut s, .Text, ty, event, emit)
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.reasoning_summary_part.done" =>
+            fragment(mut s, .Thinking, ty, event, emit)
+        "response.function_call_arguments.delta" | "response.function_call_arguments.done" =>
+            fragment(mut s, .Tool, ty, event, emit)
+        "response.completed" | "response.incomplete" => {
+            let .Some(r) = event.get("response") else { return false }
+            terminal(mut s, ty, r, emit)
+        }
+        "error" | "response.failed" | "response.cancelled" => {
+            s.error = "Responses provider returned an error event"
+            false
+        }
+        // These carry no additional output beyond the deltas and item snapshots.
+        "response.content_part.added" | "response.content_part.done" | "response.output_text.annotation.added" |
+        "response.reasoning_summary_part.added" | "response.reasoning_summary_text.done" | "response.reasoning_text.done" | "ping" => true
+        _ => false
+    }
+}
+
+priv fn read_frame(mut s: Stream, name: str, raw: str, emit: str -> ()) -> bool {
+    // Never copy a provider error body into a diagnostic: it can echo a key.
+    if name == "error" || name == "response.failed" || name == "response.cancelled" {
+        s.error = "Responses provider returned an error event"
+        return false
+    }
+    if raw.is_empty() && (name.is_empty() || name == "ping") { return true }
+    if raw.trim() == "[DONE]" {
+        s.done = true
+        return false
+    }
+    let .Some(doc) = object_doc(raw) else {
+        s.error = "Invalid JSON in Responses stream"
+        return false
+    }
+    let event = doc.root()
+    let ty = field(event, "type")
+    let named = !name.is_empty() && name != "message"
+    if named && event.get("type").is_none() { ty = name.clone() }
+    if (named && ty != name) || !dispatch(mut s, ty, event, emit) {
+        if s.error.is_empty() { s.error = "Invalid or inconsistent Responses stream event" }
+        return false
+    }
+    true
+}
+
+priv fn feed(mut s: Stream, mut decoder: piai.Sse, bytes: [u8], eof: bool, emit: str -> ()) -> bool {
+    if s.done || !s.error.is_empty() { return false }
+    s.received = s.received.saturating_add(bytes.len())
+    if s.received > 67_108_864 {
+        s.error = "Responses stream exceeded the size limit"
+        return false
+    }
+    let more = piai.decode_sse(mut decoder, bytes, eof) { name, data => read_frame(mut s, name, data, emit) }
+    if !decoder.error.is_empty() { s.error = decoder.error.clone() }
+    more
+}

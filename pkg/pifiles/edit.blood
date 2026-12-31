@@ -1,0 +1,83 @@
+// Port of edit.ts. Matching and diffing are pure; the descriptor is opened without
+// O_TRUNC and no byte is written before the full batch has passed preflight.
+namespace pifiles
+
+priv const EDIT_MAX_BYTES: u64 = 67108864
+priv const BOM: str = "\u{feff}"
+
+priv fn still_current(fd: std.os.Fd, path: str, snapshot: std.sys.Stat, raw: str, cancelled: () -> bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if snapshot.len != raw.len() || std.sys.Fs.stat_fd(fd)? != snapshot { return false }
+    // A same-size rewrite may not change a coarse mtime. Compare bytes as well as
+    // file identity; following the final symlink matches the original open.
+    let original: [u8] = raw
+    let part = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    while at < original.len() {
+        check_stop(cancelled)?
+        part.clear()
+        let count = std.num.min(CHUNK, original.len() - at)
+        let got = std.sys.Fs.read_at(fd, at, count, mut part)?
+        if got != count || !part.view_of().eq(original[at..at + count]) { return false }
+        at += count
+    }
+    let target_stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    target_stat == snapshot && std.sys.Fs.stat_fd(fd)? == snapshot
+}
+
+priv fn prepare_edit(shown: str, original: str, base: str, edits: Vec<Edit>, cancelled: () -> bool) -> (str, str) fails { Problem } {
+    let changes = match_edits(base, edits, shown, cancelled)?
+    check_stop(cancelled)?
+    let changed = splice(base, 0, base.len(), changes, 0, changes.len())?
+    if base == changed {
+        if edits.len() == 1 {
+            fail Problem { message: "No changes made to $shown. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected." }
+        }
+        fail Problem { message: "No changes made to $shown. The replacements produced identical content." }
+    }
+    let details = edit_details(shown, base, changed, changes)?
+    check_stop(cancelled)?
+    if original == base { return (changed, details) }
+    let final_text = restore_endings(original, changes)
+    if to_lf(final_text) != changed {
+        fail Problem { message: "Could not preserve the line endings in $shown." }
+    }
+    (final_text, details)
+}
+
+priv fn edit_open(fd: std.os.Fd, path: FilePath, edits: Vec<Edit>, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    check_stop(cancelled)?
+    let snapshot = std.sys.Fs.stat_fd(fd)?
+    if snapshot.len > EDIT_MAX_BYTES { fail Problem { message: "Could not edit file: ${path.shown}. File exceeds the 64MB edit limit." } }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, EDIT_MAX_BYTES)?
+    // Do not turn invalid bytes into replacement characters and silently corrupt unrelated data.
+    let raw = std.bytes.Bytes.into_str(move bytes) catch {
+        std.Malformed { .. } => fail Problem { message: "Could not edit file: ${path.shown}. File is not valid UTF-8." }
+    }
+    check_stop(cancelled)?
+    let skip: u64 = if raw.starts_with(BOM) { BOM.len() } else { 0 }
+    let original: view str = raw[skip..]
+    let (changed, details) = if original.contains("\r") {
+        let base = to_lf(original)
+        prepare_edit(path.shown, original, base, edits, cancelled)?
+    } else {
+        prepare_edit(path.shown, original, original, edits, cancelled)?
+    }
+    if !still_current(fd, path.absolute, snapshot, raw, cancelled)? {
+        fail Problem { message: "Could not edit file: ${path.shown}. File changed while applying edits. Read it again before retrying." }
+    }
+    check_stop(cancelled)?
+    // The BOM is already in the descriptor. Write after it, trimming only a stale suffix.
+    let _ = std.sys.Fs.write_at(fd, skip, changed)?
+    if skip + changed.len() < raw.len() { std.sys.Fs.truncate(fd, skip + changed.len())? }
+    check_stop(cancelled)?
+    piwire.ToolResult { text: "Successfully replaced ${edits.len()} block(s) in ${path.shown}.", details }
+}
+
+priv fn edit_file(path: FilePath, edits: Vec<Edit>, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path.absolute, .ReadWrite) catch { e => fail file_problem(path, "edit", e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    edit_open(fd, path, edits, cancelled) catch {
+        std.sys.IoError { kind, .. } => fail file_problem(path, "edit", kind)
+        _ => ?
+    }
+}

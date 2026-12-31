@@ -1,0 +1,116 @@
+// An opt-in Pi extension is trusted local code, not an authority granted to a model.
+// Keep the handle on the owning thread; never share it with provider/tool workers.
+namespace pi
+
+priv fn extension_notice(mut app: App, text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    if app.terminal { notice(mut app, text); return }
+    if app.opts.mode == "rpc" {
+        app.notice_id += 1
+        let id = "pi-notice-${app.notice_id}"
+        output(mut app, "{\"type\":\"extension_ui_request\",\"id\":\"$id\",\"method\":\"notify\",\"message\":${piwire.quote(text)},\"notifyType\":\"info\"}\n")
+    } else { std.sys.Stdio.eprintln(std.text.escape_term_hazards(text)) }
+}
+
+priv fn drain_notices(mut app: App) needs { std.sys.Stdio } {
+    for text in piext.take_notices(app.host) { extension_notice(mut app, text) }
+}
+
+priv fn active_tools(app: App) -> Vec<str> {
+    let schemas = tool_definitions(app.opts.tools)
+    schemas.append_cloned(app.extras)
+    for schema in app.host.schemas {
+        if picli.permits(app.opts, piwire.field(schema, "name")) { schemas.push(schema.clone()) }
+    }
+    schemas
+}
+
+priv fn registration_error(host: piext.Host) -> str {
+    if !host.error.is_empty() { return host.error.clone() }
+    for schema in host.schemas {
+        let name = piwire.field(schema, "name")
+        if name.is_empty() || name.starts_with("mcp__") || !pifiles.schema(name).is_empty() || !pishell.schema(name).is_empty() {
+            return "Reserved tool name: $name"
+        }
+    }
+    for cmd in host.commands {
+        if cmd is "help" | "new" | "resume" | "session" | "name" | "tree" | "fork" | "clone" | "compact" | "export" | "model" | "thinking" | "cycle-model" | "reload" | "abort" | "cancel" | "exit" | "quit" | "clear" | "settings" | "hotkeys" {
+            return "Reserved command name: /$cmd"
+        }
+    }
+    ""
+}
+
+priv fn load_extensions(mut app: App) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if app.opts.extensions.is_empty() { return "" }
+    // Never resolve the loader against the working directory. The executable and
+    // loader are installed as siblings, or there is no extension host.
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = std.path.parent(exe) ?? ""
+    if !std.path.is_abs(dir) { return "Cannot locate extension host beside pi-blood" }
+    piext.close(app.host)
+    let next = piext.open(std.path.join(dir, "pi-extension-host.mjs"), app.opts.extensions, app.opts.cwd)
+    let error = registration_error(next)
+    if !error.is_empty() {
+        piext.close(next)
+        // Failing to reload a blocking hook must never silently enable mutations.
+        app.host = piext.closed(error)
+    } else { app.host = next }
+    app.agent.tools = active_tools(app)
+    if app.terminal {
+        app.loaded_extensions = error.is_empty()
+        ui_commands(mut app)
+        ui_startup(mut app)
+    }
+    if error.is_empty() { drain_notices(mut app) }
+    error
+}
+
+priv fn extension_command(mut app: App, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !text.starts_with("/") || app.opts.extensions.is_empty() || app.agent.phase != .Idle || app.compact.active || app.shell.active { return false }
+    let at = text.find(" ") ?? text.len()
+    let name = text[1..at].clone()
+    let result = if name == "reload" {
+        let why = load_extensions(mut app)
+        if why.is_empty() { "Extensions reloaded" } else { "Extension reload failed: $why" }
+    } else {
+        if !app.host.commands.contains(name) { return false }
+        piext.command(app.host, name, text[at..].trim())
+    }
+    if !app.terminal && app.opts.mode == "text" { app.agent.final_text = result }
+    else { extension_notice(mut app, result) }
+    true
+}
+
+priv fn stopped(mut app: App, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Process } {
+    pump(mut app, signals, 0)
+    app.interrupt || app.quit || !app.error.is_empty()
+}
+
+// The native agent performs validation first. Every still-runnable slot must
+// clear the hook before being sent to any worker, including file and MCP tools.
+priv fn intercept(mut app: App, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    if app.opts.extensions.is_empty() || app.agent.phase != .Tools { return }
+    let host = app.host.clone()
+    for i in 0..app.agent.calls.len() {
+        if !piagent.can_run(app.agent, i) { continue }
+        let call = app.agent.calls[i].clone()
+        let reason = piext.before(host, call, { => stopped(mut app, signals) })
+        drain_notices(mut app)
+        if app.interrupt || app.quit || !app.error.is_empty() { return }
+        if !reason.is_empty() {
+            app.agent.blocked[i] = reason.clone()
+            piagent.tool_done(mut app.agent, i, piwire.tool_error(reason), 0, now())
+        } else if host.schemas.any({ schema => piwire.field(schema, "name") == call.name }) {
+            let start = std.sys.Clock.now()
+            let result = piext.run(host, call, { => stopped(mut app, signals) })
+            drain_notices(mut app)
+            if app.interrupt || app.quit || !app.error.is_empty() { return }
+            let ms = (std.sys.Clock.now() - start) / 1000000
+            piagent.tool_done(mut app.agent, i, result, ms, now())
+        }
+        flush(mut app)
+    }
+}

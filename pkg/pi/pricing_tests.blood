@@ -1,0 +1,17 @@
+namespace pi
+
+// Numbers from Pi 1.12.0 calculateCost(), with a strict > threshold and 1h writes.
+test "rates are tiered on the full input; provider billing takes precedence" {
+    let rates = r#"{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75,"tiers":[{"inputTokensAbove":200000,"input":6,"output":22.5,"cacheRead":0.6,"cacheWrite":7.5}]}"#
+    let sample = r#"{"input":199700,"output":500,"cacheRead":200,"cacheWrite":100,"cacheWrite1h":30,"reasoning":11,"cost":{"total":0}}"#
+    let amt = price_usage(sample, rates)
+    assert piwire.raw(amt,"reasoning") == "11"
+    let low = std.num.parse_f64(piwire.raw(piwire.raw(amt, "cost"), "total"))?
+    assert low > 0.60710249999 && low < 0.60710250001
+    let tier = price_usage(sample.replace("199700", "199701"), rates)
+    let high = std.num.parse_f64(piwire.raw(piwire.raw(tier, "cost"), "total"))?
+    assert high > 1.2104609999 && high < 1.2104610001
+    let authoritative = r#"{"input":199700,"cost":{"totalFromProvider":true,"total":0.1}}"#
+    assert price_usage(authoritative, rates) == authoritative
+    assert price_usage(sample, "") == sample
+}

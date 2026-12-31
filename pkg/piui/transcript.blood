@@ -1,0 +1,284 @@
+namespace piui
+
+priv fn hint(mut line: Rich, key: str, description: str, colors: Palette) {
+    put(mut line, key, colors.dim)
+    put(mut line, " $description", colors.muted)
+}
+
+priv fn listing(mut rows: Vec<str>, title: str, names: Vec<str>, expanded: bool, width: u64, colors: Palette) {
+    if names.is_empty() { return }
+    let labels: Vec<str> = []
+    for raw in names {
+        let name = single_line(raw)
+        if !name.is_empty() { labels.push(name) }
+    }
+    if labels.is_empty() { return }
+    if title != "Context" { labels.sort() }
+    if title == "Context" { rows.push("") }
+    let group = Rich {}
+    put(mut group, "[$title]", colors.yellow)
+    put(mut group, "\n  ${std.text.join(labels, if expanded { "\n  " } else { ", " })}", colors.dim)
+    paint_inset(mut rows, group, width, "", 0)
+    rows.push("")
+}
+
+priv fn startup(mut rows: Vec<str>, width: u64, open: bool, colors: Palette, info: Startup) {
+    let expanded = open || info.verbose
+    let details = info.verbose || info.quiet == "none"
+    if info.verbose || info.quiet != "all" { header(mut rows, width, expanded, details, colors) }
+    if details {
+        listing(mut rows, "Context", info.context, expanded, width, colors)
+        listing(mut rows, "Skills", info.skills, expanded, width, colors)
+        listing(mut rows, "Prompts", info.prompts, expanded, width, colors)
+        listing(mut rows, "Extensions", info.extensions, expanded, width, colors)
+    }
+    let spaced = false
+    for warning in info.warnings {
+        let text = single_line(warning)
+        if text.is_empty() { continue }
+        if spaced || text.starts_with("Warning: ") { rows.push("") }
+        plain(mut rows, text, colors.yellow, width, "")
+        spaced = true
+    }
+}
+
+priv fn header(mut rows: Vec<str>, width: u64, expanded: bool, details: bool, colors: Palette) {
+    rows.push("")
+    let top = Rich {}
+    let bg = if colors.indexed { "48;5;67" } else { "48;2;79;142;179" }
+    put(mut top, "▀", "${colors.logo_pink};$bg")
+    put(mut top, "▀█", colors.logo_pink)
+    put(mut top, "  ", "")
+    put(mut top, "v1.12.0", colors.dim)
+    paint(mut rows, top, width, "")
+    let second = Rich {}
+    put(mut second, "█▀", colors.logo_blue)
+    put(mut second, " ", "")
+    put(mut second, "█", colors.logo_gold)
+    put(mut second, " ", "")
+    if expanded {
+        hint(mut second, "escape", "to interrupt", colors)
+        paint(mut rows, second, width, "")
+        let commands: Vec<str> = [
+            "ctrl+c to clear", "ctrl+c twice to exit", "ctrl+d to exit (empty)",
+            "ctrl+k to delete to end", "ctrl+u to delete to start", "ctrl+y to yank",
+            "shift+tab to cycle thinking level", "ctrl+p to cycle models", "ctrl+l to select model",
+            "ctrl+o to expand tools", "ctrl+t to expand thinking", "/ for commands",
+            "! to run bash", "!! to run bash (no context)",
+            "ctrl+q to queue follow-up", "shift+enter for newline"
+        ]
+        for item in commands {
+            let space = item.find(" ") ?? item.len()
+            let line = Rich {}
+            put(mut line, item[..space], colors.dim)
+            put(mut line, item[space..], colors.muted)
+            paint(mut rows, line, width, "")
+        }
+    } else {
+        hint(mut second, "escape", "interrupt · ", colors)
+        hint(mut second, "ctrl+c/ctrl+d", "clear/exit · ", colors)
+        hint(mut second, "/", "commands · ", colors)
+        hint(mut second, "!", "bash · ", colors)
+        hint(mut second, "ctrl+o", "more", colors)
+        paint(mut rows, second, width, "")
+        let extra = if details { " and loaded resources" } else { "" }
+        plain(mut rows, "Press ctrl+o to show full startup help$extra.", colors.dim, width, "")
+    }
+    // The gap inside the Text block is padded in regular mode. The outer
+    // spacers are empty hard lines, not coloured text.
+    rows.push(" ")
+    plain(mut rows, "Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.", colors.dim, width, "")
+    rows.push("")
+}
+
+priv fn duration(ms: u64) -> str {
+    if ms < 60000 { return "${tenths((ms + 50) / 100)}s" }
+    let seconds = ms / 1000
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m ${seconds % 60}s" }
+    "${minutes / 60}h ${minutes % 60}m ${seconds % 60}s"
+}
+
+priv fn tool_lines(mut rows: Vec<str>, card: Card, width: u64, expanded: bool, colors: Palette, inset: u64) {
+    let bg = match card.state {
+        "error" => colors.failure_bg
+        "ok" => colors.success_bg
+        _ => colors.tool_bg
+    }
+    rows.push("")
+    rows.push(blank(width, bg))
+    let title = Rich {}
+    put(mut title, card.title, "1;${colors.text}")
+    if !card.target.is_empty() {
+        put(mut title, " ", "")
+        put(mut title, card.target, colors.violet)
+    }
+    put(mut title, card.qualifier, if card.tool == "read" { colors.yellow } else { colors.muted })
+    paint_inset(mut rows, title, width, bg, inset)
+    if card.tool == "read" && card.state == "ok" && !expanded {
+        rows.push(blank(width, bg))
+        return
+    }
+    let shell = card.tool == "bash"
+    let limit: u64 = if shell { 5 } else if card.tool is "grep" | "find" | "ls" { 15 } else { 10 }
+    let output: Vec<str> = []
+    if !card.preview.is_empty() {
+        for text in card.preview.split("\n") {
+            let color = if text.starts_with("+") { colors.green } else if text.starts_with("-") { colors.red } else { colors.text }
+            plain(mut output, text, color, width, bg, inset)
+        }
+    }
+    let content = if card.tool == "read" { card.text.trim_end() } else { card.text.trim() }
+    if !content.is_empty() {
+        let color = if card.state == "error" { colors.red } else { colors.muted }
+        plain(mut output, content, color, width, bg, inset)
+    }
+    if !output.is_empty() {
+        rows.push(blank(width, bg))
+        let hidden = if expanded { 0 } else { sub(output.len(), limit) }
+        if hidden > 0 && shell {
+            plain(mut rows, "... ($hidden earlier lines, ctrl+o to expand)", colors.muted, width, bg, inset)
+        }
+        let head = if shell { hidden } else { 0 }
+        let tail = if shell { output.len() } else { output.len() - hidden }
+        for i in head..tail { rows.push(output[i].clone()) }
+        if hidden > 0 && !shell {
+            plain(mut rows, "... ($hidden more lines, ctrl+o to expand)", colors.muted, width, bg, inset)
+        }
+    }
+    if shell && card.duration_ms is .Some(ms) {
+        rows.push(blank(width, bg))
+        plain(mut rows, "Took ${duration(ms)}", colors.muted, width, bg, inset)
+    }
+    rows.push(blank(width, bg))
+}
+
+priv fn render_card(mut card: Card, width: u64, expanded: bool, hidden: bool, colors: Palette, info: Startup, inset: u64) {
+    if card.columns == width && card.expanded == expanded && card.hidden == hidden && card.light == colors.light { return }
+    let rows: Vec<str> = []
+    match card.kind {
+        "header" => startup(mut rows, width, expanded, colors, info)
+        "user" => {
+            if card.separated { rows.push("") }
+            rows.push(blank(width, colors.user_bg))
+            markdown(mut rows, card.text, width, colors.text, colors.user_bg, colors, inset)
+            rows.push(blank(width, colors.user_bg))
+        }
+        "assistant" => {
+            let spacer = true
+            for part in card.parts {
+                // Sanitize the whole partial block, not individual deltas: a
+                // control string can be split at any position by the provider.
+                let text = clean(part.text).trim()
+                if text.is_empty() { continue }
+                if spacer { rows.push("") }
+                if part.thinking && hidden { plain(mut rows, "Thinking...", colors.thinking, width, "", inset) }
+                else { markdown(mut rows, text, width, if part.thinking { colors.thinking } else { "" }, "", colors, inset) }
+                spacer = part.thinking
+            }
+            if !card.text.is_empty() {
+                rows.push("")
+                plain(mut rows, card.text, colors.red, width, "", inset)
+            }
+        }
+        "tool" => tool_lines(mut rows, card, width, expanded, colors, inset)
+        _ => {
+            rows.push("")
+            plain(mut rows, card.text, if card.kind == "status" { colors.dim } else { colors.muted }, width, "")
+        }
+    }
+    card.lines = rows
+    card.columns = width
+    card.expanded = expanded
+    card.hidden = hidden
+    card.light = colors.light
+}
+
+// Project an anchor through rewrapping using visible text, not ANSI length,
+// background padding or a percentage of the entire transcript. Only the
+// single card crossing the viewport edge needs this work on resize.
+priv fn ink(row: str) -> u64 { clean(row).replace(" ", "").len() }
+
+priv fn flow_anchor(lines: Vec<str>, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(at, lines.len()) { n += ink(lines[i]) }
+    n
+}
+
+priv fn row_for_ink(lines: Vec<str>, bytes: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..lines.len() {
+        if n == bytes { return i }
+        n += ink(lines[i])
+        if n > bytes { return i }
+    }
+    lines.len()
+}
+
+priv fn history_rows(mut s: Screen, width: u64, room: u64, resized: bool, origin: Origin) -> Vec<str> {
+    let height: u64 = 0
+    let reflow = resized && width != s.viewport.width
+    let previous_end = if reflow { 0 } else { s.viewport.content_height }
+    let anchored = if s.fullscreen { s.viewport.top.is_some() } else { origin.measured }
+    let old_first = if s.fullscreen { s.viewport.top ?? 0 } else { s.viewport.first + origin.hidden }
+    let old_height: u64 = 0
+    let first = old_first
+    for card in mut s.transcript {
+        let seen = reflow && card.columns != 0
+        let next_old = old_height + card.lines.len()
+        let edge = anchored && reflow && old_height <= old_first && old_first < next_old
+        let offset = if edge { flow_anchor(card.lines, old_first - old_height) } else { 0 }
+        render_card(mut card, width, s.expanded, s.hide_thinking, s.colors, s.welcome, s.layout.output_padding)
+        if edge { first = height + row_for_ink(card.lines, offset) }
+        height += card.lines.len()
+        if seen { previous_end = height }
+        if anchored && reflow && next_old > old_height && next_old <= old_first { first = height }
+        old_height = next_old
+    }
+    let bottom = sub(height, room)
+    let top = bottom
+    let pinned = false
+    if s.fullscreen {
+        if anchored { top = std.num.min(first, bottom) }
+        pinned = top < bottom
+        s.viewport.top = if pinned { .Some(top) } else { .None }
+    } else if origin.rebased {
+        top = 0
+    } else if origin.measured {
+        top = std.num.min(first, height)
+    } else if resized {
+        // Unknown terminal: don't assume the previous shell can be cleared.
+        top = std.num.min(previous_end, bottom)
+    } else {
+        // The active region may be shorter than the terminal if its top was
+        // committed to scrollback by a previous resize. Never replay it.
+        top = std.num.min(s.viewport.first, height)
+    }
+    s.viewport.first = std.num.max(top, bottom)
+    s.viewport.content_height = height
+    s.viewport.page_height = room
+    let end = if s.fullscreen { std.num.min(height, top + room) } else { height }
+    let rows = Vec.with_capacity<str>(room)
+    let current: u64 = 0
+    for card in s.transcript {
+        if current >= end { break }
+        let last = current + card.lines.len()
+        if last > top {
+            for i in sub(top, current)..std.num.min(card.lines.len(), end - current) {
+                rows.push(card.lines[i].clone())
+            }
+        }
+        current = last
+    }
+    if pinned && room > 1 && rows.len() == room {
+        let label = clip(" ↓ Jump to latest message · Ctrl+End ", width)
+        let left = (width - cells(label)) / 2
+        let style = "${s.colors.user_bg};${s.colors.text}"
+        rows[room - 1] = "${repeated(" ", left)}${tint(label, style)}"
+    }
+    if s.fullscreen && rows.len() < room {
+        let padding = room - rows.len()
+        for _ in 0..padding { rows.push("") }
+    }
+    rows
+}

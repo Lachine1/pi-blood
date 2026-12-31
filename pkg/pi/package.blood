@@ -1,0 +1,21 @@
+Package {
+    name: "pi"
+    version: "0.1.1"
+    entry: "pi.main"
+    caps: [.Fs, .Env, .Clock, .Random, .Process, .Stdio, .Tty, .Scheduler, .Net]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "piwire", caps: [] },
+        Dep { name: "piagent", caps: [] },
+        Dep { name: "piai", caps: [.Clock], allow_ffi: true },
+        Dep { name: "piresponses", caps: [.Clock], allow_ffi: true },
+        Dep { name: "pianthropic", caps: [.Clock], allow_ffi: true },
+        Dep { name: "pimcp", caps: [.Clock, .Process] },
+        Dep { name: "piext", caps: [.Fs, .Clock, .Process] },
+        Dep { name: "pifiles", caps: [.Fs] },
+        Dep { name: "pishell", caps: [.Fs, .Process, .Clock, .Random] },
+        Dep { name: "pistore", caps: [.Fs, .Clock, .Random] },
+        Dep { name: "picli", caps: [.Fs, .Env] },
+        Dep { name: "piui", caps: [] }
+    ]
+}

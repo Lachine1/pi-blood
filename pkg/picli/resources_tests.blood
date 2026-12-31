@@ -1,0 +1,212 @@
+namespace picli
+
+test "picli: UTF-8 file arguments precede positional prompt and stdin stays with the caller" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/note.txt", "\u{feff}café 猫")?
+        std.sys.write_text("/src/empty", "")?
+        std.sys.Fs.write("/src/binary", b"\xff\x00")?
+        let opts = parse(["-p", "@note.txt", "@empty", "--", "read", "this", "  then 猫\n"], "/src")
+        assert opts.error == ""
+        assert opts.prompt == "<file name=\"/src/note.txt\">\ncafé 猫\n</file>\nread"
+        assert opts.additional_prompts.len() == 2
+        assert opts.additional_prompts[0] == "this" && opts.additional_prompts[1] == "  then 猫\n"
+        let mixed = parse(["first message", "-p", "second message", "@note.txt", "", "/last"], "/src")
+        assert mixed.prompt == "<file name=\"/src/note.txt\">\ncafé 猫\n</file>\nfirst message"
+        assert std.text.join(mixed.additional_prompts, "|") == "second message||/last"
+        assert parse(["@note.txt"], "/src").additional_prompts.is_empty()
+        assert parse(["--", "@missing"], "/src").error.contains("missing")
+        assert parse(["@binary"], "/src").error.contains("UTF-8")
+        assert parse(["--mode", "rpc", "@note.txt"], "/src").error.contains("RPC")
+        assert parse(["-p"], "/src").prompt == ""
+    }
+}
+
+test "picli: settings remove disabled skills and prompts before listing or expansion" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg/skills/skip")?
+        std.sys.Fs.make_dir_all("/cfg/skills/nested/private")?
+        std.sys.Fs.make_dir_all("/cfg/skills/public")?
+        std.sys.Fs.make_dir_all("/cfg/prompts")?
+        std.sys.Fs.make_dir_all("/cfg/extra")?
+        std.sys.write_text("/cfg/skills/skip/SKILL.md", "---\ndescription: Disabled skill\n---\nSkip")?
+        std.sys.write_text("/cfg/skills/nested/private/SKILL.md", "---\ndescription: Disabled nested\n---\nPrivate")?
+        std.sys.write_text("/cfg/skills/public/SKILL.md", "---\ndescription: Public\n---\nVisible")?
+        std.sys.write_text("/cfg/prompts/skip.md", "Skip prompt")?
+        std.sys.write_text("/cfg/prompts/draft.md", "Draft prompt")?
+        std.sys.write_text("/cfg/prompts/keep.md", "Keep prompt")?
+        std.sys.write_text("/cfg/extra/hide.md", "Hidden extra")?
+        std.sys.write_text("/cfg/settings.json", r#"{"skills":["-skills/skip","+skills/skip","!skills/**/priv*"],"prompts":["extra","!hide.md","-./prompts/skip.md","+prompts/skip.md","+prompts/keep.md","!prompts/*.md"]}"#)?
+        let opts = parse([], "/src")
+        assert opts.error == "" && opts.skills.len() == 1 && opts.templates.len() == 1
+        assert opts.append_system.contains("Public") && !opts.append_system.contains("Disabled")
+        assert expand(opts, "/skill:skip") == "/skill:skip"
+        assert expand(opts, "/skill:private") == "/skill:private"
+        assert expand(opts, "/skip") == "/skip" && expand(opts, "/draft") == "/draft"
+        assert expand(opts, "/hide") == "/hide" && expand(opts, "/keep") == "Keep prompt"
+        let manual = parse(["--skill", "/cfg/skills/skip", "--prompt-template", "/cfg/prompts/skip.md"], "/src")
+        assert manual.error == "" && manual.skills.len() == 2 && manual.templates.len() == 2
+        assert expand(manual, "/skill:skip").contains("Skip") && expand(manual, "/skip") == "Skip prompt"
+        std.sys.write_text("/cfg/extra/note-猫.md", "Unicode")?
+        std.sys.write_text("/cfg/settings.json", r#"{"skills":["!skills/*","+skills/public","-/cfg/skills/public/SKILL.md"],"prompts":["extra","!extra/note-?.md","-prompts/*.md"]}"#)?
+        let selective = parse([], "/src")
+        assert selective.error == "" && selective.skills.len() == 1
+        assert expand(selective, "/skill:private").contains("Private")
+        assert expand(selective, "/note-猫") == "/note-猫" && expand(selective, "/draft") == "Draft prompt"
+    }
+}
+
+test "picli: project overrides are trusted, scoped and applied before name collisions" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg/prompts")?
+        std.sys.Fs.make_dir_all("/src/.pi/prompts")?
+        std.sys.Fs.make_dir_all("/src/.agents/skills/test")?
+        std.sys.write_text("/cfg/prompts/check.md", "Global check")?
+        std.sys.write_text("/src/.pi/prompts/check.md", "Project check")?
+        std.sys.write_text("/src/.pi/prompts/show.md", "Project show")?
+        std.sys.write_text("/src/.agents/skills/test/SKILL.md", "---\ndescription: Scoped\n---\nBody")?
+        std.sys.write_text("/src/.pi/settings.json", r#"{"skills":["-skills/test"],"prompts":["!prompts/check.md","-/cfg/prompts/check.md","/cfg/prompts"]}"#)?
+        let denied = parse(["-na"], "/src")
+        assert !denied.trusted && denied.templates.len() == 1 && denied.skills.is_empty()
+        assert expand(denied, "/check") == "Global check" && expand(denied, "/show") == "/show"
+        let allowed = parse(["-a"], "/src")
+        assert allowed.error == "" && allowed.trusted && allowed.skills.is_empty()
+        assert expand(allowed, "/check") == "Global check" && expand(allowed, "/show") == "Project show"
+        let manual = parse(["-a", "--prompt-template", ".pi/prompts/check.md"], "/src")
+        assert expand(manual, "/check") == "Project check"
+    }
+}
+
+test "picli: trust gates project settings, system prompts, instructions, templates and skills" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/repo/src/.pi/skills/nested/review")?
+        std.sys.Fs.make_dir_all("/repo/src/.pi/prompts")?
+        std.sys.write_text("/cfg/AGENTS.md", "Global rule")?
+        std.sys.write_text("/cfg/SYSTEM.md", "Global system")?
+        std.sys.write_text("/cfg/APPEND_SYSTEM.md", "Global addendum")?
+        std.sys.write_text("/repo/CLAUDE.md", "Ancestor rule")?
+        std.sys.write_text("/repo/src/AGENTS.override.md", "Local rule")?
+        std.sys.write_text("/repo/src/AGENTS.md", "Shadowed rule")?
+        std.sys.write_text("/repo/src/.pi/settings.json", r#"{"defaultProjectTrust":"always","defaultModel":"project-id","extensions":["ignored.ts"]}"#)?
+        std.sys.write_text("/repo/src/.pi/SYSTEM.md", "Project system")?
+        std.sys.write_text("/repo/src/.pi/APPEND_SYSTEM.md", "Project addendum")?
+        std.sys.write_text("/repo/src/.pi/prompts/hello.md", "Hello $1")?
+        std.sys.write_text("/repo/src/.pi/skills/nested/review/SKILL.md", "---\ndescription: Review A & B\n---\nLook closely.")?
+        let denied = parse([], "/repo/src")
+        assert denied.error == "" && !denied.trusted && denied.model != "project-id"
+        assert denied.system == "Global system" && denied.append_system.contains("Global addendum")
+        assert denied.append_system.contains("Global rule") && !denied.append_system.contains("Local rule")
+        assert denied.skills.is_empty() && denied.templates.is_empty()
+        assert denied.context_paths == ["/cfg/SYSTEM.md", "/cfg/APPEND_SYSTEM.md", "/cfg/AGENTS.md"]
+        assert expand(denied, "/hello Bob") == "/hello Bob"
+        std.sys.write_text("/cfg/trust.json", r#"{"/repo":true,"/repo/src":null}"#)?
+        let allowed = parse([], "/repo/src")
+        assert allowed.error == "" && allowed.trusted && allowed.model == "project-id"
+        assert allowed.extensions.is_empty()
+        assert allowed.system == "Project system" && allowed.append_system.contains("Project addendum")
+        assert !allowed.append_system.contains("Shadowed rule")
+        assert allowed.context_paths == ["/repo/src/.pi/SYSTEM.md", "/repo/src/.pi/APPEND_SYSTEM.md", "/cfg/AGENTS.md", "/repo/CLAUDE.md", "/repo/src/AGENTS.override.md"]
+        assert allowed.append_system.find("Global rule")? < allowed.append_system.find("Ancestor rule")?
+        assert allowed.append_system.find("Ancestor rule")? < allowed.append_system.find("Local rule")?
+        assert allowed.append_system.contains("<available_skills>")
+        assert allowed.append_system.contains("Review A &amp; B") && !allowed.append_system.contains("Look closely.")
+        assert allowed.skills.len() == 1 && piwire.field(allowed.skills[0], "name") == "review"
+        assert piwire.field(allowed.skills[0], "path") == "/repo/src/.pi/skills/nested/review/SKILL.md"
+        assert allowed.templates.len() == 1 && piwire.field(allowed.templates[0], "description") == "Hello $1"
+        assert expand(allowed, "/hello Bob") == "Hello Bob"
+        let skill = expand(allowed, "/skill:review these edits")
+        assert skill.contains("References are relative to /repo/src/.pi/skills/nested/review.")
+        assert skill.ends_with("Look closely.\n</skill>\n\nthese edits")
+        assert !parse(["--no-approve"], "/repo/src").trusted
+        std.sys.write_text("/cfg/trust.json", r#"{"/repo":true,"/repo/src":false}"#)?
+        assert !parse([], "/repo/src").trusted
+        let limited = parse(["-a", "-nc", "-np", "-ns", "-ne", "-e", "manual.ts"], "/repo/src")
+        assert limited.trusted && limited.no_extensions && limited.no_templates && limited.no_skills && limited.no_context
+        assert limited.skills.is_empty() && limited.templates.is_empty() && limited.extensions.len() == 1
+        assert !limited.append_system.contains("rule")
+    }
+}
+
+test "picli: explicit prompt and resource paths remain available without discovery" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/base.md", "\u{feff}Replace.")?
+        std.sys.write_text("/src/more.md", "Append.")?
+        std.sys.write_text("/src/manual.md", "---\nname: hidden\ndescription: 'Manual only'\ndisable-model-invocation: true\n---\nHidden body")?
+        std.sys.write_text("/src/check.md", "---\r\ndescription: \"Review changes\"\r\n---\r\nReview $1")?
+        let opts = parse([
+            "--system-prompt", "base.md", "--append-system-prompt", "First.", "--append-system-prompt", "more.md",
+            "-ns", "--skill", "manual.md", "-np", "--prompt-template", "check.md", "-na"
+        ], "/src")
+        assert opts.error == ""
+        assert opts.system == "Replace." && opts.append_system == "First.\n\nAppend."
+        assert opts.skills.len() == 1 && piwire.field(opts.skills[0], "description") == "Manual only"
+        assert expand(opts, "/skill:hidden").contains("Hidden body")
+        assert opts.templates.len() == 1 && piwire.field(opts.templates[0], "description") == "Review changes"
+        assert expand(opts, "/check 'a b'") == "Review a b"
+        assert expand(opts, "/unknown x") == "/unknown x"
+        assert expand(opts, "plain /check") == "plain /check"
+        assert parse(["--prompt-template", "missing.md"], "/src").error.contains("missing.md")
+    }
+}
+
+test "picli: prompt substitutions, quotes, defaults, slices and literal dollar arguments" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg/prompts")?
+        std.sys.write_text("/cfg/prompts/show.md", r#"$1|${2:-fallback}|$3|${@:2:2}|${@:3}|$@|$ARGUMENTS|${6:-$1}"#)?
+        std.sys.write_text("/cfg/prompts/pair.md", r#"$1|$2|${@:-empty}|${ARGUMENTS:-empty}"#)?
+        let opts = parse([], "/src")
+        assert opts.error == ""
+        assert expand(opts, r#"/show 'a b' "" $1 z"#) == r#"a b|fallback|$1| $1|$1 z|a b  $1 z|a b  $1 z|$1"#
+        assert expand(opts, "/pair") == "||empty|empty"
+        assert expand(opts, r#"/pair "say \"hi\"" don't"#) == r#"say "hi"|don't|say "hi" don't|say "hi" don't"#
+        assert expand(opts, "/pair\n猫 'two words'") == "猫|two words|猫 two words|猫 two words"
+        assert expand(opts, "/pair 'oops x") == "'oops|x|'oops x|'oops x"
+    }
+}
+
+test "picli: resource scope, disabled discovery, deleted files and hostile links" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user/")
+        std.sys.Fs.make_dir_all("/user/.pi/agent")?
+        std.sys.Fs.make_dir_all("/src/.pi/prompts")?
+        std.sys.Fs.make_dir_all("/src/.agents/skills/report")?
+        std.sys.write_text("/user/.pi/settings.json", "invalid")?
+        std.sys.write_text("/src/.pi/prompts/do.md", r#"$1 ${@:0:1} ${@:2:18446744073709551616} ${@:bad}"#)?
+        std.sys.write_text("/src/.agents/skills/report/SKILL.md", "---\ndescription: >-\n  A folded\n  description\n---\nBody")?
+        std.sys.Fs.symlink("/user/.pi/agent", "/user/old-data")?
+        std.sys.Fs.symlink("/user/.pi/settings.json", "/src/AGENTS.md")?
+        assert parse(["-a"], "/user").error == ""
+        assert parse(["--agent-dir", "/user/old-data"], "/src").error.contains("--agent-dir")
+        let opts = parse(["-a"], "/src")
+        assert opts.error == "" && !opts.append_system.contains("invalid")
+        assert opts.skills.len() == 1 && piwire.field(opts.skills[0], "description") == "A folded description"
+        assert expand(opts, "/do abc b c") == r#"abc abc b c ${@:bad}"#
+        std.sys.Fs.remove("/src/.pi/prompts/do.md")?
+        assert expand(opts, "/do abc b c") == "/do abc b c"
+        assert parse(["-a", "--no-skills"], "/src").skills.is_empty()
+    }
+}
+
+test "picli: trust is fail-closed and home config is never treated as project config" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Fs.make_dir_all("/home/test/.pi-blood/agent")?
+        std.sys.Fs.make_dir_all("/home/test/.pi")?
+        std.sys.write_text("/home/test/.pi/settings.json", "must not parse this")?
+        std.sys.write_text("/home/test/.pi-blood/agent/settings.json", r#"{"defaultProjectTrust":"always"}"#)?
+        let home = parse(["-a"], "/home/test")
+        assert home.error == "" && home.agent_dir == "/home/test/.pi-blood/agent"
+        std.sys.write_text("/home/test/.pi-blood/agent/trust.json", "invalid")?
+        let broken = parse([], "/src")
+        assert !broken.trusted && broken.error.contains("trust.json")
+    }
+}

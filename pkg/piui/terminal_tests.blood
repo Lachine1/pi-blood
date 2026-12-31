@@ -1,0 +1,176 @@
+namespace piui
+
+// Coordinates are zero-based, measured in the pinned Pi TUI, not byte offsets.
+test "main buffer startup has a chat spacer and wraps a separator at its actual column" {
+    let s = init("/repo", "local", "regular")
+    let _ = draw(mut s, 96, 28)
+    assert s.viewport.cursor_row == 9
+    assert clean(s.viewport.frame[3]).trim() == "Press ctrl+o to show full startup help and loaded resources."
+    assert feed(mut s, "\x1b[200~quote the note 猫 🧪\x1b[201~").is_empty()
+    let _ = draw(mut s, 72, 21)
+    assert clean(s.viewport.frame[3]).trim_end() == " · ctrl+o more"
+    assert s.viewport.cursor_row == 11 && s.viewport.cursor_column == 20
+    assert feed(mut s, "\r") == ["submit:quote the note 猫 🧪"]
+}
+
+test "transcript wraps spaces, not editor data, and preserves deliberate indentation" {
+    let lines: Vec<str> = []
+    plain(mut lines, "123456  next\n    x", "", 8, "")
+    assert lines.len() == 3 && clean(lines[0]).trim_end() == " 123456"
+    assert clean(lines[1]).trim_end() == " next"
+    assert clean(lines[2]).trim_end() == "     x"
+    let ui = init("/repo", "local", "fullscreen")
+    let _ = feed(mut ui, "\x1b[200~123456  next\n    x\x1b[201~")
+    let _ = draw(mut ui, 7, 14)
+    assert feed(mut ui, "\r") == ["submit:123456  next\n    x"]
+}
+
+test "tool paths and ranges are separate from the bold tool verb in both themes" {
+    let s = init("/repo", "cpu", "fullscreen")
+    observe(mut s, r#"{"type":"tool_execution_start","toolCallId":"a","toolName":"read","args":{"path":"src/foo bar:example","offset":17,"limit":3}}"#)
+    observe(mut s, r#"{"type":"tool_execution_end","toolCallId":"a","toolName":"read","result":{"content":"invisible"}}"#)
+    let frame = draw(mut s, 60, 24)
+    assert frame.contains("\x1b[1;38;2;222;224;225mread\x1b[0m")
+    assert frame.contains("\x1b[38;2;167;152;215msrc/foo bar:example")
+    assert frame.contains("\x1b[38;2;205;154;34m:17-19") && !frame.contains("invisible")
+    set_theme(mut s, "light")
+    let next = draw(mut s, 60, 24)
+    assert next.contains("\x1b[38;2;116;89;180msrc/foo bar:example")
+    assert next.contains("\x1b[38;2;143;104;2m:17-19")
+}
+
+test "assistant uses the terminal foreground and one spacer, not tinted text or a dangling card margin" {
+    let s = init("/repo", "cpu", "regular")
+    observe(mut s, r#"{"role":"assistant","content":"First **line**"}"#)
+    observe(mut s, r#"{"role":"assistant","content":"Next paragraph"}"#)
+    let _ = draw(mut s, 88, 24)
+    let at = s.viewport.cursor_row
+    assert s.viewport.frame[at - 5].starts_with(" First \x1b[1mline")
+    assert clean(s.viewport.frame[at - 4]).trim().is_empty()
+    assert s.viewport.frame[at - 3].starts_with(" Next paragraph")
+    assert clean(s.viewport.frame[at - 2]).trim().is_empty()
+}
+
+test "a high context warning colors only the context percentage, not usage or model" {
+    let s = init("/repo", "cpu", "fullscreen")
+    observe(mut s, r#"{"type":"model_changed","model":{"id":"cpu","contextWindow":10000,"reasoning":false}}"#)
+    observe(mut s, r#"{"role":"assistant","content":"ok","usage":{"input":8000,"output":5,"cacheRead":1000,"totalTokens":9005}}"#)
+    let _ = draw(mut s, 82, 22)
+    let stats = s.viewport.frame[21]
+    assert stats.contains("\x1b[38;2;126;136;142m↑8.0k ↓5 R1.0k CH11.1%")
+    assert stats.contains("\x1b[38;2;234;127;129m90.0%/10k")
+    assert clean(stats).ends_with("cpu") && cells(clean(stats)) == 82
+}
+
+test "cursor reports are bounded, fragmented and scoped to a pending shared resize" {
+    let s = init("/repo", "local", "regular")
+    set_terminal(mut s, false, .Reflow)
+    let _ = draw(mut s, 96, 28)
+    assert feed(mut s, "a\x1b[10;1R").is_empty() && s.viewport.measured_y.is_none()
+    assert request_cursor(mut s) && awaiting_cursor(s) && !request_cursor(mut s)
+    assert feed(mut s, "\x1b[0;2R\x1b[32767;1Rb\x1b[1").is_empty()
+    assert awaiting_cursor(s)
+    assert feed(mut s, "1;3Rc").is_empty() && !awaiting_cursor(s)
+    assert s.viewport.measured_y == .Some(10)
+    let frame = draw(mut s, 72, 21)
+    assert !frame.contains("\x1b[3J") && !frame.contains("\x1b[2J")
+    assert frame.starts_with("\x1b[?2026h") && frame.ends_with("\x1b[?2026l")
+    assert s.viewport.measured_y.is_none() && draw(mut s, 72, 21).is_empty()
+    assert feed(mut s, "\x1b[200~d").is_empty() && !request_cursor(mut s)
+    assert feed(mut s, "e\x1b[201~").is_empty()
+    assert request_cursor(mut s)
+    let _ = draw(mut s, 84, 28)
+    assert !awaiting_cursor(s) && feed(mut s, "\x1b[8;5Rf\r") == ["submit:abcdef"]
+}
+
+test "viewport reset cannot escalate a shared terminal to an exclusive buffer" {
+    for mode in ["regular", "fullscreen"] {
+        let s = init("/repo", "test", mode)
+        let _ = draw(mut s, 82, 20)
+        reset_session(mut s, "/repo", "new")
+        set_terminal(mut s, false, .Exclusive)
+        assert !request_cursor(mut s)
+        assert !draw(mut s, 72, 18).contains("\x1b[3J")
+    }
+}
+
+test "repeated status toggles coalesce, and user messages keep their chat separator" {
+    let s = init("/", "local", "regular")
+    set_startup(mut s, Startup { quiet: "all" })
+    assert feed(mut s, "\x0f\x0f\x14").is_empty()
+    assert s.transcript.len() == 2
+    observe(mut s, r#"{"role":"user","content":"new question"}"#)
+    let _ = draw(mut s, 80, 24)
+    assert clean(s.viewport.frame[1]).trim() == "Thinking blocks: hidden"
+    assert s.viewport.frame[2].is_empty()
+    assert s.viewport.frame[3].contains("\x1b[48;2;33;59;73m")
+}
+
+test "quiet and verbose startup use real names, not untrusted control text or invented labels" {
+    let s = init("/", "local", "regular")
+    set_terminal(mut s, true, .Shared)
+    set_startup(mut s, Startup { quiet: "details", extensions: ["tool.ts"] })
+    let simple = draw(mut s, 92, 34)
+    assert simple.contains("full startup help.") && !simple.contains("tool.ts")
+    assert !simple.contains("38;2;") && simple.contains("38;5;174m")
+    set_startup(mut s, Startup { quiet: "all", verbose: true, extensions: ["one.ts\x1b[2J"],
+        prompts: ["/a"], context: ["PROJECT.md"], skills: ["design"] })
+    let details = draw(mut s, 92, 34)
+    assert details.contains("[Extensions]") && details.contains("one.ts") && !details.contains("\x1b[2J")
+    assert details.contains("[Skills]") && details.contains("design") && details.contains("PROJECT.md")
+    assert details.contains("[Prompts]") && details.contains("/a")
+    set_theme(mut s, "light")
+    let light = draw(mut s, 92, 34)
+    assert !light.contains("38;2;") && light.contains("38;5;94m[Extensions]")
+}
+
+test "padded hardware cursor moves by grapheme without changing either the draft or terminal width" {
+    let s = init("/demo", "模型", "fullscreen")
+    set_terminal(mut s, false, .Shared, Layout { hardware_cursor: true, editor_padding: 2, output_padding: 0 })
+    observe(mut s, r#"{"type":"session_info_changed","name":"作業 / 確認"}"#)
+    let first = draw(mut s, 10, 14)
+    assert first.contains("\x1b[?25h") && !first.contains("\x1b[7m") && s.viewport.cursor_column == 2
+    let _ = feed(mut s, "abcd猫")
+    let _ = draw(mut s, 10, 14)
+    assert s.viewport.cursor_column == 8
+    let _ = feed(mut s, "\x1b[D")
+    let moved = draw(mut s, 10, 14)
+    assert !moved.contains("abcd") && !moved.contains("\x1b[7m") && s.viewport.cursor_column == 6
+    for w in 1..40 {
+        let _ = draw(mut s, w, 12)
+        assert s.viewport.cursor_column < w && s.viewport.cursor_row < 12
+        for row in s.viewport.frame { assert cells(clean(row)) <= w }
+    }
+    assert feed(mut s, "!\r") == ["submit:abcd!猫"]
+}
+
+test "resize keeps the same card in view while pinned, and the bottom action returns to live output" {
+    let s = init("/demo", "cpu", "fullscreen")
+    for i in 0..20 { notice(mut s, "line-$i: words that wrap differently on a smaller terminal") }
+    let _ = draw(mut s, 80, 16)
+    let _ = feed(mut s, "\x1b[5~")
+    let _ = draw(mut s, 80, 16)
+    let pinned = clean(s.viewport.frame[1]).trim().split(":")[0].clone()
+    assert !pinned.is_empty() && s.viewport.top.is_some()
+    let _ = draw(mut s, 32, 16)
+    assert clean(s.viewport.frame[1]).contains(pinned)
+    let _ = feed(mut s, "\x1b[1;5F")
+    let _ = draw(mut s, 32, 16)
+    assert s.viewport.top.is_none() && std.text.join(s.viewport.frame, "\n").contains("line-19")
+}
+
+test "expanded reads keep leading whitespace and wrapped links release underline before padding" {
+    let s = init("/test", "local", "regular")
+    set_startup(mut s, Startup { quiet: "all" })
+    observe(mut s, r#"{"type":"tool_execution_start","toolCallId":"a","toolName":"read","args":{"path":"a.txt"}}"#)
+    observe(mut s, r#"{"type":"tool_execution_end","toolCallId":"a","toolName":"read","result":{"content":"    one\n    two\n"}}"#)
+    let _ = feed(mut s, "\x0f")
+    let body = clean(draw(mut s, 32, 20))
+    assert body.contains("     one") && body.contains("     two")
+    let line = Rich {}
+    put(mut line, "123456  next", "4;38;5;97")
+    let lines: Vec<str> = []
+    paint(mut lines, line, 8, "")
+    assert lines.len() == 2 && lines[0].ends_with("123456\x1b[0m")
+    assert lines[1] == " \x1b[4;38;5;97mnext\x1b[0m"
+}

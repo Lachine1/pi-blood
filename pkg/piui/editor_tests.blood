@@ -1,0 +1,206 @@
+namespace piui
+
+test "read bursts are ordered and Enter only submits once" {
+    let s = init("/work", "offline", "fullscreen")
+    let actions = feed(mut s, "hello: x\r\n/world arg:1\r\rnext\r")
+    assert actions.len() == 3
+    assert actions[0] == "submit:hello: x"
+    assert actions[1] == "command:/world arg:1"
+    assert actions[2] == "submit:next"
+    assert feed(mut s, "\x04")[0] == "exit"
+}
+
+test "arrows survive split CSI, SS3, emoji and combining characters" {
+    let s = init("/work", "offline", "regular")
+    assert feed(mut s, "Aé中e\u{301}👩🏽‍💻🇫🇷!\x1b").is_empty()
+    assert feed(mut s, "[").is_empty()
+    assert feed(mut s, "D\x7f\x7f\x7f\x1bOD\x1b[3").is_empty()
+    assert feed(mut s, "~+\r")[0] == "submit:Aé+!"
+    assert feed(mut s, "π\x1b[H\x04abc\x01d\x05e\r")[0] == "submit:dabce"
+}
+
+test "history de-duplicates submissions, preserves a draft and navigates its visual rows" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed(mut s, "one\rtwo\rone\r").len() == 3
+    assert feed(mut s, "\x1b[A\x1b[A\r")[0] == "submit:two"
+    assert feed(mut s, "draft\x01\x1b[A\x1b[B!\r")[0] == "submit:!draft"
+    assert feed(mut s, "cat\x1b[13;2udog\x1b[A!\r")[0] == "submit:cat!\ndog"
+    assert feed(mut s, "first\\\rsecond\nthird\r")[0] == "submit:first\nsecond\nthird"
+    let _ = draw(mut s, 5, 8)
+    assert feed(mut s, "abcdef\x1b[A_\r")[0] == "submit:ab_cdef"
+}
+
+test "paste is atomic even when its delimiters are split, and cannot invoke actions" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed(mut s, "before \x1b[20").is_empty()
+    assert feed(mut s, "0~A\r\n\tB\rC\x03\x04\x1b[31mred\x1b[0m\x1b[20").is_empty()
+    assert feed(mut s, "1~ after").is_empty()
+    assert feed(mut s, "\r")[0] == "submit:before A\n    B\nCred after"
+    assert feed(mut s, "\x1b[200~1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\x1b[201~").is_empty()
+    assert draw(mut s, 80, 24).contains("[paste #1 +11 lines]")
+    assert feed(mut s, "\x1b[D!\r")[0] == "submit:!1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11"
+}
+
+test "completion, cancel and editing do not submit stale suggestions" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed(mut s, "/mod").is_empty()
+    assert draw(mut s, 88, 24).contains("/model")
+    assert feed(mut s, "\toffline\r")[0] == "command:/model offline"
+    assert feed(mut s, "/qu\r")[0] == "command:/quit"
+    assert feed(mut s, "/mo\x1b").is_empty()
+    assert feed(mut s, "").is_empty()
+    assert feed(mut s, "\r")[0] == "command:/mo"
+    assert feed(mut s, "\x1b[200~/mo\x1b[201~\r")[0] == "command:/mo"
+}
+
+test "streaming steering, follow-up, Escape timeout and key release" {
+    let s = init("/work", "offline", "fullscreen")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    assert feed(mut s, "\x1b").is_empty()
+    assert feed(mut s, "[Dnow\r")[0] == "steer:now"
+    assert feed(mut s, "later\x1b\r")[0] == "follow:later"
+    assert feed(mut s, "more\x1b[13;3u")[0] == "follow:more"
+    assert feed(mut s, "\x1b[27;1:3u\x1b[13;1:3u").is_empty()
+    assert feed(mut s, "\x1b").is_empty()
+    assert feed(mut s, "")[0] == "abort"
+    assert feed(mut s, "").is_empty()
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    assert feed(mut s, "idle\x1b\r")[0] == "submit:idle"
+    assert feed(mut s, "delete\x03").is_empty()
+    assert feed(mut s, "\x03")[0] == "exit"
+}
+
+test "kill, yank, undo and focus-safe key repeats" {
+    let s = init("/work", "offline", "regular")
+    assert feed(mut s, "two words\x17\x19\r")[0] == "submit:two words"
+    assert feed(mut s, "apple pie\x1b[1;5D\x0b\x1f\r")[0] == "submit:apple pie"
+    assert feed(mut s, "one\x1b[13;1:2u\x1b[13;1:3u\x1b[I\x1b[O").is_empty()
+    assert feed(mut s, "!\r")[0] == "submit:one!"
+    assert feed(mut s, "\x1b[200~discard\r").is_empty()
+    let _ = close(mut s)
+    assert feed(mut s, "\x1b[201~\r").is_empty()
+}
+
+test "every UTF-8 split preserves the same edit, including paste delimiters and OSC replies" {
+    let stream = "\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\αβ\x1b[D\x1b[200~猫\r\n🙂\x1b[201~\x1b[C!\r"
+    for at in 0..stream.len() {
+        if !stream.is_char_boundary(at) { continue }
+        let s = init("/work", "offline", "fullscreen")
+        assert feed(mut s, stream[..at]).is_empty()
+        let actions = feed(mut s, stream[at..])
+        assert actions.len() == 1 && actions[0] == "submit:α猫\n🙂β!"
+    }
+}
+
+test "large pastes survive reordering, undo and lookalike marker text" {
+    let s = init("/work", "offline", "fullscreen")
+    let a = repeated("🐈", 510)
+    let b = repeated("猫", 1001)
+    assert feed(mut s, "\x1b[200~$a\x1b[201~\x01\x1b[200~$b\x1b[201~").is_empty()
+    assert feed(mut s, "\x7f\x1f\x05[paste #1 1020 chars]\r")[0] == "submit:$b${a}[paste #1 1020 chars]"
+    assert feed(mut s, "\x1b[200~$b\x1b[201~\x7fnext\r")[0] == "submit:next"
+}
+
+test "CSI-u extended text, repeats, release, focus reset and modified Enter aliases" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed(mut s, "\x1b[97u\x1b[97;1:2u\x1b[97;1:3u\x1b[29483;1u\x1b[13u")[0] == "submit:aa猫"
+    assert feed(mut s, "\x03\x1b[O\x1b[I\x03").is_empty()
+    assert feed(mut s, "hey\x1b[27;2;13~there\r")[0] == "submit:hey\nthere"
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    assert feed(mut s, "when ready\x1b[27;3;13~")[0] == "follow:when ready"
+    assert feed(mut s, "\x1b[27u\x1b[27;1:2u\x1b[27;1:3u").len() == 1
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    assert feed(mut s, "\x1b[27u").is_empty()
+}
+
+test "selection and recovery shortcuts own one action each" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed(mut s, "/\x1b[B\x1b[A\tname\r")[0] == "command:/model name"
+    assert feed(mut s, "!ls\x1b[27uclean\r")[0] == "submit:clean"
+    assert feed(mut s, "\x1b[27u\x1b[27u")[0] == "command:/tree"
+    assert feed(mut s, "\x0c")[0] == "command:/model"
+    assert feed(mut s, "\x1b[Z")[0] == "command:/thinking minimal"
+    observe(mut s, r#"{"type":"thinking_level_changed","level":"medium"}"#)
+    assert feed(mut s, "\x1b[Z")[0] == "command:/thinking high"
+}
+
+test "streaming Escape emits abort once and restores steering, followUp and expanded draft for submit" {
+    let s = init("/work", "offline", "fullscreen")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    assert feed(mut s, "first\n猫\r")[0] == "steer:first\n猫"
+    assert feed(mut s, "later\x1b\r")[0] == "follow:later"
+    observe(mut s, r#"{"type":"queue_update","steering":["already sent"]}"#)
+    observe(mut s, r#"{"type":"queue_update","steering":["first\n猫","second"],"followUp":["later\u001b]52;c;hidden\u0007"]}"#)
+    let preview = draw(mut s, 80, 32)
+    assert preview.contains("Steering: first 猫") && preview.contains("Follow-up: later")
+    let paste = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11"
+    assert feed(mut s, "draft \x1b[200~$paste\x1b[201~\x1b").is_empty()
+    let actions = feed(mut s, "")
+    assert actions.len() == 1 && actions[0] == "abort"
+    assert feed(mut s, "\x1b[27u").is_empty()
+    assert s.queue.is_empty()
+    let restored = "first\n猫\n\nsecond\n\nlater\n\ndraft $paste"
+    assert s.editor.doc.text == restored && s.editor.doc.cursor == restored.len()
+    observe(mut s, r#"{"type":"queue_update","steering":[],"followUp":[]}"#)
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    let submitted = feed(mut s, "!\r")
+    assert submitted.len() == 1 && submitted[0] == "submit:$restored!"
+}
+
+test "CSI-u Escape abort restores the queue as one undoable edit and never replays it" {
+    let s = init("/work", "offline", "regular")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    observe(mut s, r#"{"type":"queue_update","steering":[],"followUp":["follow one","follow two"]}"#)
+    assert feed(mut s, "draft\x1b[D\x1b[27u")[0] == "abort"
+    assert s.editor.doc.text == "follow one\n\nfollow two\n\ndraft"
+    assert feed(mut s, "\x1f").is_empty()
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    assert feed(mut s, "\x1b[27u")[0] == "abort"
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    assert feed(mut s, "!\r")[0] == "submit:draf!t"
+}
+
+test "Ctrl+P, CSI-u and modifyOtherKeys emit command:/cycle-model once per press and preserve draft" {
+    let s = init("/work", "offline", "fullscreen")
+    let raw = feed(mut s, "draft\x10")
+    assert raw.len() == 1 && raw[0] == "command:/cycle-model"
+    assert feed(mut s, "\x1b[11").is_empty()
+    let kitty = feed(mut s, "2;5u\x1b[112;5:2u\x1b[112;5:3u")
+    assert kitty.len() == 1 && kitty[0] == "command:/cycle-model"
+    let xterm = feed(mut s, "\x1b[27;5;112~\r")
+    assert xterm.len() == 2 && xterm[0] == "command:/cycle-model" && xterm[1] == "submit:draft"
+    assert feed(mut s, "\x0f").is_empty()
+    assert draw(mut s, 84, 40).contains("ctrl+p")
+}
+
+test "Ctrl+C clears, expires at 500 ms and emits exit at 499 ms; release and repeat cannot exit" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed_at(mut s, "draft\x03", 0).is_empty()
+    assert s.editor.doc.text.is_empty()
+    assert feed_at(mut s, "\x1b[99;5:2u\x1b[99;5:3u", 100).is_empty()
+    assert feed_at(mut s, "\x03", 500).is_empty()
+    assert feed_at(mut s, "\x03", 1500).is_empty()
+    assert feed_at(mut s, "\x1b[O\x1b[I\x03", 1501).is_empty()
+    assert feed_at(mut s, "\x03", 1100).is_empty()
+    let actions = feed_at(mut s, "\x1b[99;5uignored\r", 1599)
+    assert actions.len() == 1 && actions[0] == "exit"
+    let _ = close(mut s)
+    assert feed_at(mut s, "\x03\x03", 1600).is_empty()
+}
+
+test "double Escape uses press time, not flush time, for the 500 ms command:/tree window" {
+    let s = init("/work", "offline", "fullscreen")
+    assert feed_at(mut s, "\x1b", 0).is_empty()
+    assert feed_at(mut s, "", 30).is_empty()
+    assert feed_at(mut s, "\x1b", 500).is_empty()
+    assert feed_at(mut s, "", 510).is_empty()
+    assert feed_at(mut s, "\x1b", 999).is_empty()
+    let tree = feed_at(mut s, "", 1050)
+    assert tree.len() == 1 && tree[0] == "command:/tree"
+    assert feed_at(mut s, "\x1b[27u\x1b[27;1:2u\x1b[27;1:3u", 1100).is_empty()
+    assert feed_at(mut s, "\x1b[27u", 1600).is_empty()
+    assert feed_at(mut s, "\x1b[O\x1b[I\x1b[27u", 1610).is_empty()
+    assert feed_at(mut s, "!pwd\x1b[27u\x1b[27u", 1620).is_empty()
+    assert feed_at(mut s, "\x1b[27u", 1630)[0] == "command:/tree"
+}

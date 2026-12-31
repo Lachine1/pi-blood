@@ -1,0 +1,198 @@
+namespace pianthropic
+
+priv fn example() -> piwire.Request {
+    piwire.Request {
+        api: "anthropic-messages", provider: "anthropic", model: "claude-haiku-4-5",
+        api_key: "fixture-only", messages: [r#"{"role":"user","content":"hello"}"#]
+    }
+}
+
+priv fn header(post: piai.Post, name: str) -> str {
+    for h in post.headers {
+        if std.text.ascii_lower_str(h.name) == name { return h.value.clone() }
+    }
+    ""
+}
+
+test "anthropic request: canonical endpoint, version, API key header only, timeout and retries" {
+    let req = example()
+    req.retries = 4
+    req.timeout_ms = 25_000
+    for base in ["", "https://api.anthropic.com/", "https://api.anthropic.com/v1//"] {
+        req.base_url = base.clone()
+        let .Ok(p) = prepare(req) else {
+            assert false
+            return
+        }
+        assert p.url == "https://api.anthropic.com/v1/messages" && !p.allow_loopback_http
+        assert p.timeout_ms == req.timeout_ms && p.retries == req.retries
+        assert header(p, "x-api-key") == req.api_key && header(p, "authorization").is_empty()
+        assert header(p, "accept") == "text/event-stream" && header(p, "content-type") == "application/json"
+        assert header(p, "anthropic-version") == "2023-06-01" && header(p, "anthropic-beta").is_empty()
+        assert !p.body.contains(req.api_key) && !p.body.contains("api.anthropic.com")
+    }
+    req.api_key = ""
+    assert prepare(req).is_err()
+    req.base_url = "http://127.0.0.1:8080/v1/"
+    let .Ok(local) = prepare(req) else {
+        assert false
+        return
+    }
+    assert local.allow_loopback_http && local.url == "http://127.0.0.1:8080/v1/messages"
+    assert header(local, "x-api-key").is_empty()
+}
+
+test "anthropic request: credentials never go to a lookalike; reject OAuth, header injection, wrong API" {
+    let req = example()
+    for bad in ["http://api.anthropic.com", "https://api.anthropic.com.invalid", "http://127.0.0.1.invalid", "http://localhost@invalid", "http://127.1:8080", "file:///fixture", "https://api.anthropic.com/v1?token=x"] {
+        req.base_url = bad.clone()
+        assert prepare(req).is_err()
+    }
+    req.base_url = ""
+    for bad in ["fixture\r\nInjected: yes", "sk-ant-oat-test-only", " "] {
+        req.api_key = bad.clone()
+        let .Err(message) = prepare(req) else {
+            assert false
+            return
+        }
+        assert !message.is_empty() && !message.contains("fixture") && !message.contains("sk-ant-oat")
+    }
+    req = example()
+    req.api = "openai-completions"
+    assert prepare(req).is_err()
+}
+
+test "anthropic request: Pi system, ordered assistant calls, adjacent results, cache boundaries, schemas" {
+    let req = example()
+    req.system = "Use \"read\".\nKeep order."
+    req.max_tokens = 300
+    req.messages = [
+        r#"{"role":"system","content":"skip-mirrored-prompt"}"#,
+        r#"{"role":"user","content":"hello"}"#,
+        r#"{"role":"assistant","content":[{"type":"text","text":"check"},{"type":"toolCall","id":"a|x/y","name":"read","arguments":{"path":"a.txt"}},{"type":"toolCall","id":"b","name":"ls","arguments":{}}]}"#,
+        r#"{"role":"toolResult","toolCallId":"a|x/y","toolName":"read","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}],"details":"not-for-provider"}"#,
+        r#"{"role":"system","content":"ignored"}"#,
+        r#"{"role":"toolResult","toolCallId":"b","toolName":"ls","isError":true,"content":[{"type":"text","text":"missing"}]}"#,
+        r#"{"role":"user","content":"again"}"#
+    ]
+    req.tools = [
+        r##"{"name":"read","description":"Read file","parameters":{"type":"object","properties":{"path":{"$ref":"#/$defs/Path"}},"required":["path"],"$defs":{"Path":{"type":"string"}},"additionalProperties":false,"oneOf":[{}]},"constrainedSampling":{"type":"json_schema","strict":"prefer"}}"##,
+        r#"{"name":"ls","description":"List files","parameters":{"type":"object"}}"#
+    ]
+    let raw = request_body(req)
+    assert !raw.contains("not-for-provider") && !raw.contains("skip-mirrored") && !raw.contains("ignored")
+    let body = std.json.Value.parse(raw)?
+    assert body.get("stream")?.as_bool() == .Some(true) && body.get("model")?.as_str() == .Some(req.model.clone())
+    assert body.get("max_tokens")?.as_u64() == .Some(300)
+    let system = body.get("system")?.at(0)?
+    assert system.get("text")?.as_str() == .Some(req.system.clone())
+    assert system.get("cache_control")?.get("type")?.as_str() == .Some("ephemeral")
+    let msgs = body.get("messages")?
+    assert msgs.len() == 4 && msgs.at(0)?.get("content")?.as_str() == .Some("hello")
+    let blocks = msgs.at(1)?.get("content")?
+    assert blocks.len() == 3 && blocks.at(0)?.get("text")?.as_str() == .Some("check")
+    assert blocks.at(1)?.get("id")?.as_str() == .Some("a_x_y")
+    assert blocks.at(1)?.get("type")?.as_str() == .Some("tool_use")
+    assert blocks.at(1)?.get("input")?.get("path")?.as_str() == .Some("a.txt")
+    let results = msgs.at(2)?.get("content")?
+    assert msgs.at(2)?.get("role")?.as_str() == .Some("user") && results.len() == 2
+    assert results.at(0)?.get("type")?.as_str() == .Some("tool_result")
+    assert results.at(0)?.get("tool_use_id")?.as_str() == .Some("a_x_y")
+    assert results.at(0)?.get("content")?.as_str() == .Some("one\ntwo")
+    assert results.at(1)?.get("is_error")?.as_bool() == .Some(true)
+    let last = msgs.at(3)?.get("content")?.at(0)?
+    assert last.get("text")?.as_str() == .Some("again") && last.get_view("cache_control").is_some()
+    let tools = body.get("tools")?
+    let read = tools.at(0)?
+    assert read.get("name")?.as_str() == .Some("read") && read.get("description")?.as_str() == .Some("Read file")
+    assert read.get_view("cache_control").is_none() && tools.at(1)?.get_view("cache_control").is_some()
+    assert read.get("eager_input_streaming")?.as_bool() == .Some(true)
+    let schema = read.get("input_schema")?
+    assert schema.get("properties")?.get("path")?.is_object() && schema.get("required")?.at(0)?.as_str() == .Some("path")
+    assert schema.get("additionalProperties")?.as_bool() == .Some(false) && schema.get_view("oneOf").is_none()
+    assert schema.get(r#"$defs"#)?.get("Path")?.is_object()
+    assert tools.at(1)?.get("input_schema")?.get("required")?.is_array()
+}
+
+test "anthropic request: split images on failed results, preserve successful ones and repair missing results" {
+    let req = example()
+    req.messages = [
+        r#"{"role":"user","content":[{"type":"text","text":" "},{"type":"image","data":"AAAA","mimeType":"image/png"}]}"#,
+        r#"{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"read","arguments":{}},{"type":"toolCall","id":"b","name":"read","arguments":{}},{"type":"toolCall","id":"c","name":"ls","arguments":{}}]}"#,
+        r#"{"role":"toolResult","toolCallId":"a","toolName":"read","isError":true,"content":[{"type":"text","text":"failed"},{"type":"image","data":"BBBB","mimeType":"image/png"},{"type":"image","data":"CCCC","mimeType":"image/jpeg"}]}"#,
+        r#"{"role":"toolResult","toolCallId":"b","toolName":"read","content":[{"type":"image","data":"DDDD","mimeType":"image/webp"}]}"#
+    ]
+    let msgs = std.json.Value.parse(request_body(req))?.get("messages")?
+    assert msgs.len() == 3
+    let user = msgs.at(0)?.get("content")?
+    assert user.len() == 1 && user.at(0)?.get("source")?.get("type")?.as_str() == .Some("base64")
+    assert user.at(0)?.get("source")?.get("media_type")?.as_str() == .Some("image/png")
+    let parts = msgs.at(2)?.get("content")?
+    assert parts.len() == 6 && parts.at(0)?.get("content")?.as_str() == .Some("failed\n(image attached after the tool results)")
+    let good = parts.at(1)?.get("content")?
+    assert good.at(0)?.get("text")?.as_str() == .Some("(see attached image)")
+    assert good.at(1)?.get("source")?.get("data")?.as_str() == .Some("DDDD")
+    assert parts.at(2)?.get("tool_use_id")?.as_str() == .Some("c") && parts.at(2)?.get("is_error")?.as_bool() == .Some(true)
+    assert parts.at(2)?.get("content")?.as_str() == .Some("No result provided")
+    assert parts.at(3)?.get("text")?.as_str() == .Some("Images from the error result of tool call a (read):")
+    assert parts.at(4)?.get("source")?.get("data")?.as_str() == .Some("BBBB")
+    assert parts.at(5)?.get("source")?.get("media_type")?.as_str() == .Some("image/jpeg")
+    assert parts.at(5)?.get_view("cache_control").is_some()
+}
+
+test "anthropic request: replay only same-model signatures; skip failed assistants" {
+    let req = example()
+    req.messages.push(r#"{"role":"assistant","api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","content":[{"type":"thinking","thinking":"","thinkingSignature":"signed"},{"type":"thinking","thinking":"hidden","redacted":true,"thinkingSignature":"opaque"},{"type":"thinking","thinking":"plain"},{"type":"text","text":"done"}]}"#)
+    req.messages.push(r#"{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"aborted"}]}"#)
+    req.messages.push(r#"{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"failed"}]}"#)
+    let msgs = std.json.Value.parse(request_body(req))?.get("messages")?
+    assert msgs.len() == 2
+    let content = msgs.at(1)?.get("content")?
+    assert content.at(0)?.get("signature")?.as_str() == .Some("signed")
+    assert content.at(1)?.get("type")?.as_str() == .Some("redacted_thinking") && content.at(1)?.get("data")?.as_str() == .Some("opaque")
+    assert content.at(2)?.get("text")?.as_str() == .Some("plain")
+    req.model = "claude-sonnet-4-6"
+    let body = request_body(req)
+    assert body.contains("done") && !body.contains("signed") && !body.contains("opaque") && !body.contains("plain")
+}
+
+test "anthropic request: explicit off, legacy budget, adaptive effort and no incompatible thinking header" {
+    let req = example()
+    let base = std.json.Value.parse(request_body(req))?
+    assert base.get("thinking")?.get("type")?.as_str() == .Some("disabled")
+    assert base.get("max_tokens")?.as_u64() != .Some(0) && base.get_view("tools").is_none()
+    req.thinking = "low"
+    let .Ok(post) = prepare(req) else {
+        assert false
+        return
+    }
+    let limits = std.json.Value.parse(post.body)?.get("thinking")?
+    assert limits.get("type")?.as_str() == .Some("enabled") && limits.get("budget_tokens")?.as_u64() == .Some(2048)
+    assert header(post, "anthropic-beta") == "interleaved-thinking-2025-05-14"
+    req.model = "claude-opus-4-8"
+    req.thinking = "xhigh"
+    let .Ok(next) = prepare(req) else {
+        assert false
+        return
+    }
+    let adaptive = std.json.Value.parse(next.body)?
+    assert adaptive.get("thinking")?.get("type")?.as_str() == .Some("adaptive")
+    assert adaptive.get("output_config")?.get("effort")?.as_str() == .Some("xhigh")
+    assert header(next, "anthropic-beta").is_empty()
+    req.model = "claude-fable-5"
+    req.thinking = "off"
+    assert std.json.Value.parse(request_body(req))?.get_view("thinking").is_none()
+}
+
+test "anthropic request: malformed inputs never become a partial provider request" {
+    let req = example()
+    for msg in ["{", "null", r#"{"role":"assistant","content":[{"type":"toolCall","name":"x","id":"tc","arguments":"{}"}]}"#, r#"{"role":"user","content":[{"type":"image","mimeType":"text/plain","data":"AAA"}]}"#] {
+        req.messages = [msg.clone()]
+        assert request_body(req).is_empty()
+    }
+    req = example()
+    for tool in ["{", "null", r#"{"name":"x","parameters":[]}"#, r#"{"name":"x","parameters":{},"constrainedSampling":{"type":"json_schema","strict":"require"}}"#] {
+        req.tools = [tool.clone()]
+        assert request_body(req).is_empty()
+    }
+}

@@ -1,0 +1,249 @@
+// edit-diff.ts: align complete lines in the union of 32-line edit windows, then
+// render the same changes as a numbered display diff and a unified patch.
+namespace pifiles
+
+priv const MARGIN: u64 = 32
+priv const CONTEXT: u64 = 4
+priv const DIFF_BYTE_LIMIT: u64 = 16777216
+priv const DIFF_LINE_LIMIT: u64 = 300000
+priv const MATRIX_CELLS: u64 = 1048576
+
+@derive(Copy)
+priv struct Window {
+    priv old_start: u64
+    priv old_end: u64
+    priv old_line: u64
+    priv new_start: u64
+    priv new_end: u64
+    priv new_line: u64
+}
+
+priv fn windows(base: str, changes: Vec<Replacement>) -> Vec<Window> {
+    let result: Vec<Window> = []
+    let cursor: u64 = 0
+    let lines: u64 = 0
+    let removed_bytes: u64 = 0
+    let added_bytes: u64 = 0
+    let removed_lines: u64 = 0
+    let added_lines: u64 = 0
+    for r in changes {
+        let start = line_start(base, r.start)
+        let end = covered_end(base, r.end)
+        for _ in 0..MARGIN {
+            if start > 0 { start = line_start(base, start - 1) }
+            if end < base.len() { end = line_after(base, end) }
+        }
+        let last = result.len()
+        let merged = last > 0 && start <= result[last - 1].old_end
+        if !merged {
+            lines += std.bytes.count_byte(base[cursor..start], '\n')
+            cursor = start
+            result.push(Window {
+                old_start: start, old_end: end, old_line: lines,
+                new_start: start - removed_bytes + added_bytes,
+                new_end: 0, new_line: lines - removed_lines + added_lines,
+            })
+        }
+        removed_bytes += r.end - r.start
+        added_bytes += r.text.len()
+        removed_lines += std.bytes.count_byte(base[r.start..r.end], '\n')
+        added_lines += std.bytes.count_byte(r.text, '\n')
+        let i = result.len() - 1
+        let until = std.num.max(result[i].old_end, end)
+        result[i].old_end = until
+        result[i].new_end = until - removed_bytes + added_bytes
+    }
+    result
+}
+
+@derive(Copy)
+priv struct Span {
+    priv start: u64
+    priv end: u64
+}
+
+@derive(Copy)
+priv struct Row {
+    priv sign: u8
+    priv old_line: u64
+    priv new_line: u64
+    priv span: Span
+}
+
+priv struct Report {
+    priv width: u64
+    priv first: u64 = 0
+    priv display: str = ""
+    priv patch: str
+    priv skipped: bool = false
+}
+
+priv fn diff_too_large() -> Problem {
+    Problem { message: "Edit diff exceeds preview limits. Split the replacement into smaller edits." }
+}
+
+priv fn spans(text: str) -> Vec<Span> fails { Problem } {
+    if text.len() > DIFF_BYTE_LIMIT || line_count(text) > DIFF_LINE_LIMIT { fail diff_too_large() }
+    let lines: Vec<Span> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = line_after(text, start)
+        lines.push(Span { start, end })
+        start = end
+    }
+    lines
+}
+
+priv fn same_line(a: str, x: Span, b: str, y: Span) -> bool {
+    if x.end - x.start != y.end - y.start { return false }
+    let lhs: view str = a[x.start..x.end]
+    let rhs: view str = b[y.start..y.end]
+    lhs == rhs
+}
+
+// LCS for the changed middle of one window. Bound the matrix independently of the
+// number of inserted lines: a very large rewrite is still a valid remove/add hunk.
+priv fn lcs(a: str, left: Vec<Span>, b: str, right: Vec<Span>, prefix: u64, rows: u64, cols: u64) -> Vec<u32> {
+    let stride = cols + 1
+    if rows == 0 || cols == 0 || (rows + 1) * stride > MATRIX_CELLS { return [] }
+    let grid: Vec<u32> = Vec.filled((rows + 1) * stride, 0)
+    let i = rows
+    while i > 0 {
+        i -= 1
+        let j = cols
+        while j > 0 {
+            j -= 1
+            let k = i * stride + j
+            let value = if same_line(a, left[prefix + i], b, right[prefix + j]) {
+                grid[k + stride + 1] + 1
+            } else {
+                std.num.max(grid[k + stride], grid[k + 1])
+            }
+            grid[k] = value
+        }
+    }
+    grid
+}
+
+priv fn align(a: str, b: str, window: Window) -> Vec<Row> fails { Problem } {
+    let left = spans(a)?
+    let right = spans(b)?
+    let prefix: u64 = 0
+    while prefix < left.len() && prefix < right.len() && same_line(a, left[prefix], b, right[prefix]) { prefix += 1 }
+    let x = left.len()
+    let y = right.len()
+    while x > prefix && y > prefix && same_line(a, left[x - 1], b, right[y - 1]) {
+        x -= 1
+        y -= 1
+    }
+    let matrix = lcs(a, left, b, right, prefix, x - prefix, y - prefix)
+    let stride = y - prefix + 1
+    let rows: Vec<Row> = Vec.with_capacity(left.len() + right.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() || j < right.len() {
+        let old_line = window.old_line + i + 1
+        let new_line = window.new_line + j + 1
+        if i < prefix || (i >= x && j >= y) || (i < x && j < y && same_line(a, left[i], b, right[j])) {
+            rows.push(Row { sign: ' ', old_line, new_line, span: left[i] })
+            i += 1
+            j += 1
+        } else {
+            let index = (i - prefix) * stride + j - prefix
+            if i < x && (j == y || matrix.is_empty() || matrix[index + stride] >= matrix[index + 1]) {
+                rows.push(Row { sign: '-', old_line, new_line, span: left[i] })
+                i += 1
+            } else {
+                rows.push(Row { sign: '+', old_line, new_line, span: right[j] })
+                j += 1
+            }
+        }
+    }
+    rows
+}
+
+priv fn marker(mut report: Report) {
+    if !report.skipped {
+        report.display.push(" ".repeat(report.width + 2))
+        report.display.push("...\n")
+        report.skipped = true
+    }
+}
+
+priv fn emit_row(mut report: Report, row: Row, text: str) {
+    let sign = if row.sign == '+' { "+" } else if row.sign == '-' { "-" } else { " " }
+    let number = if row.sign == '+' { row.new_line } else { row.old_line }
+    let digits = "$number"
+    let complete = text.ends_with("\n")
+    let end = if complete { text.len() - 1 } else { text.len() }
+    report.display.push(sign)
+    if digits.len() < report.width { report.display.push(" ".repeat(report.width - digits.len())) }
+    report.display.push(digits)
+    report.display.push(" ")
+    report.display.push(text[..end])
+    report.display.push("\n")
+    report.patch.push(sign)
+    report.patch.push(text)
+    if !complete { report.patch.push("\n\\ No newline at end of file\n") }
+    report.skipped = false
+}
+
+priv fn emit_hunk(mut report: Report, a: str, b: str, rows: Vec<Row>, start: u64, end: u64) fails { Problem } {
+    let removed: u64 = 0
+    let added: u64 = 0
+    for i in start..end {
+        if rows[i].sign != '+' { removed += 1 }
+        if rows[i].sign != '-' { added += 1 }
+    }
+    let old_start = if removed == 0 { rows[start].old_line - 1 } else { rows[start].old_line }
+    let new_start = if added == 0 { rows[start].new_line - 1 } else { rows[start].new_line }
+    report.patch.push("@@ -$old_start,$removed +$new_start,$added @@\n")
+    for i in start..end {
+        let row = rows[i]
+        let span = row.span
+        if row.sign == '+' {
+            emit_row(mut report, row, b[span.start..span.end])
+        } else {
+            emit_row(mut report, row, a[span.start..span.end])
+        }
+        if report.patch.len() + report.display.len() > DIFF_BYTE_LIMIT { fail diff_too_large() }
+    }
+}
+
+priv fn emit_window(mut report: Report, a: str, b: str, window: Window) fails { Problem } {
+    let rows = align(a, b, window)?
+    let cursor: u64 = 0
+    while cursor < rows.len() {
+        let first = cursor
+        while first < rows.len() && rows[first].sign == ' ' { first += 1 }
+        if first == rows.len() { break }
+        if report.first == 0 { report.first = rows[first].new_line }
+        let start = if first > CONTEXT { first - CONTEXT } else { 0 }
+        if start > cursor { marker(mut report) }
+        let last = first
+        let i = first + 1
+        while i < rows.len() && i - last <= 2 * CONTEXT + 1 {
+            if rows[i].sign != ' ' { last = i }
+            i += 1
+        }
+        let end = std.num.min(rows.len(), last + CONTEXT + 1)
+        emit_hunk(mut report, a, b, rows, start, end)?
+        if end < rows.len() { marker(mut report) }
+        cursor = end
+    }
+}
+
+priv fn edit_details(path: str, base: str, changed: str, changes: Vec<Replacement>) -> str fails { Problem } {
+    let max_lines = std.num.max(std.bytes.count_byte(base, '\n'), std.bytes.count_byte(changed, '\n')) + 1
+    let width = "$max_lines".len()
+    let report = Report { width, patch: "--- $path\n+++ $path\n" }
+    let ranges = windows(base, changes)
+    for window in ranges {
+        let a: view str = base[window.old_start..window.old_end]
+        let b: view str = changed[window.new_start..window.new_end]
+        emit_window(mut report, a, b, window)?
+    }
+    if report.display.is_empty() { fail Problem { message: "Could not compute edit diff." } }
+    let diff: view str = report.display[..report.display.len() - 1]
+    "{\"diff\":${piwire.quote(diff)},\"patch\":${piwire.quote(report.patch)},\"firstChangedLine\":${report.first}}"
+}

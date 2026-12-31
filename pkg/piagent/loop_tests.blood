@@ -1,0 +1,100 @@
+namespace piagent
+
+priv fn fresh() -> Agent {
+    let o = piwire.Options { provider: "portfixture", model: "offline", api: "faux", tools: ["read"] }
+    new(o, [r#"{"name":"read","description":"Read a file","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}"#], [])
+}
+
+priv fn call(id: str) -> piwire.Call {
+    piwire.Call { id: id.clone(), name: "read", args: r#"{"path":"note.txt"}"# }
+}
+
+test "parallel: completion events follow workers but persisted results follow assistant order" {
+    let a = fresh()
+    start(mut a, "go", 10)
+    accept(mut a, piwire.Answer { calls: [call("a"), call("b")], stop: "toolUse" }, 12)
+    assert a.phase == .Tools
+    assert can_run(a, 0) && can_run(a, 1)
+    tool_done(mut a, 1, piwire.ToolResult { text: "second" }, 3, 15)
+    assert !can_run(a, 1)
+    assert a.messages.len() == 3
+    tool_done(mut a, 0, piwire.ToolResult { text: "first" }, 5, 17)
+    finish_tools(mut a, 17)
+    let ended: Vec<str> = []
+    for out in take(mut a) {
+        let evt = std.json.Value.parse(out.event)?
+        if evt.get("type")?.as_str() == .Some("tool_execution_end") {
+            ended.push(piwire.field(out.event, "toolCallId"))
+        }
+    }
+    assert ended == ["b", "a"]
+    assert piwire.field(a.messages[3], "toolCallId") == "a"
+    assert piwire.field(a.messages[4], "toolCallId") == "b"
+    assert a.phase == .Model
+}
+
+test "never run length-truncated, malformed or unregistered tool calls" {
+    let a = fresh()
+    start(mut a, "go", 1)
+    accept(mut a, piwire.Answer { calls: [call("a")], stop: "length" }, 2)
+    assert !can_run(a, 0)
+    finish_tools(mut a, 3)
+    assert piwire.flag(a.messages[3], "isError")
+    let b = piwire.Call { id: "b", name: "read", args: "{" }
+    let c = piwire.Call { id: "c", name: "bash" }
+    let d = piwire.Call { id: "d", name: "read", args: "{}" }
+    accept(mut a, piwire.Answer { calls: [b, c, d], stop: "toolUse" }, 4)
+    for i in 0..3 { assert !can_run(a, i) }
+    finish_tools(mut a, 5)
+    for out in take(mut a) { assert std.json.Value.parse(out.event)?.is_object() }
+}
+
+test "steer after current turn; follow up only after tools and steering; abort settles once" {
+    let a = fresh()
+    start(mut a, "go", 1)
+    enqueue(mut a, "later", true)
+    enqueue(mut a, "now", false)
+    accept(mut a, piwire.Answer { calls: [call("a")], stop: "toolUse" }, 2)
+    tool_done(mut a, 0, piwire.ToolResult { text: "one" }, 0, 2)
+    finish_tools(mut a, 2)
+    assert piwire.text(a.messages[4]) == "now"
+    accept(mut a, piwire.Answer { text: "reply" }, 3)
+    assert piwire.text(a.messages[6]) == "later"
+    cancel(mut a, 4)
+    cancel(mut a, 5)
+    assert a.phase == .Idle && a.aborted
+    let count: u64 = 0
+    for out in take(mut a) {
+        if piwire.field(out.event, "type") == "agent_settled" { count += 1 }
+    }
+    assert count == 1
+}
+
+test "native scripted read really consumes changed tool results" {
+    for result in ["The brass key hangs beside the blue door.\n", "A different note.\n"] {
+        let a = fresh()
+        start(mut a, "Read note.txt and quote its contents.", 1)
+        let initial = a.messages.clone()
+        let first = faux(initial, "", { update => delta(mut a, update) })
+        accept(mut a, first, 2)
+        assert a.calls[0].name == "read"
+        tool_done(mut a, 0, piwire.ToolResult { text: result.clone() }, 0, 3)
+        finish_tools(mut a, 3)
+        let request = a.messages.clone()
+        let answer = faux(request, "", { update => delta(mut a, update) })
+        accept(mut a, answer, 4)
+        assert a.phase == .Idle && !a.aborted
+        assert a.final_text == result.trim()
+        let outputs = take(mut a)
+        if result.starts_with("The brass") { assert outputs.len() == 27 }
+        let saves: u64 = 0
+        for out in outputs {
+            assert std.json.Value.parse(out.event)?.is_object()
+            if !out.entry.is_empty() {
+                assert piwire.raw(out.entry, "message") == piwire.raw(out.event, "message")
+                saves += 1
+            }
+        }
+        assert saves == 5
+    }
+}

@@ -1,0 +1,193 @@
+// A line is plain UTF-8 plus byte-indexed style runs. Only this module turns
+// those runs into SGR. Wrap before painting so ANSI never consumes a column,
+// and a row can always be repainted independently of its neighbours.
+namespace piui
+
+priv const RESET: str = "\x1b[0m"
+
+// Pre-resolved sRGB and xterm-256 tokens from Pi v1.12.0's dark/light themes.
+// Use the same palette throughout a frame, including the brand and borders.
+priv struct Palette {
+    light: bool = false
+    indexed: bool = false
+    text: str = "38;2;222;224;225"
+    muted: str = "38;2;157;165;169"
+    dim: str = "38;2;126;136;142"
+    violet: str = "38;2;167;152;215"
+    blue: str = "38;2;105;173;208"
+    green: str = "38;2;104;183;141"
+    red: str = "38;2;234;127;129"
+    yellow: str = "38;2;205;154;34"
+    thinking: str = "3;38;2;150;160;164"
+    user_bg: str = "48;2;33;59;73"
+    tool_bg: str = "48;2;52;56;58"
+    success_bg: str = "48;2;37;65;49"
+    failure_bg: str = "48;2;91;40;42"
+    syntax_string: str = "38;2;222;141;90"
+    syntax_variable: str = "38;2;93;179;186"
+    off: str = "38;2;108;118;123"
+    minimal: str = "38;2;104;128;141"
+    low: str = "38;2;84;137;164"
+    medium: str = "38;2;97;133;204"
+    high: str = "38;2;151;118;229"
+    xhigh: str = "38;2;222;84;193"
+    max: str = "38;2;254;84;98"
+    bash: str = "38;2;94;178;134"
+    logo_pink: str = "38;2;228;138;122"
+    logo_blue: str = "38;2;79;142;179"
+    logo_gold: str = "38;2;234;182;93"
+}
+
+priv fn palette(light: bool, indexed: bool) -> Palette {
+    if !light && !indexed { return Palette {} }
+    if indexed {
+        return Palette {
+            light, indexed
+            text: if light { "38;5;237" } else { "38;5;254" }
+            muted: if light { "38;5;60" } else { "38;5;145" }
+            dim: "38;5;102"
+            violet: if light { "38;5;97" } else { "38;5;140" }
+            blue: if light { "38;5;30" } else { "38;5;74" }
+            green: if light { "38;5;65" } else { "38;5;72" }
+            red: if light { "38;5;161" } else { "38;5;174" }
+            yellow: if light { "38;5;94" } else { "38;5;172" }
+            thinking: if light { "3;38;5;102" } else { "3;38;5;109" }
+            user_bg: if light { "48;5;189" } else { "48;5;23" }
+            tool_bg: if light { "48;5;254" } else { "48;5;237" }
+            success_bg: if light { "48;5;188" } else { "48;5;23" }
+            failure_bg: if light { "48;5;224" } else { "48;5;52" }
+            syntax_string: if light { "38;5;130" } else { "38;5;173" }
+            syntax_variable: if light { "38;5;30" } else { "38;5;73" }
+            off: if light { "38;5;251" } else { "38;5;66" }
+            minimal: if light { "38;5;152" } else { "38;5;66" }
+            low: if light { "38;5;146" } else { "38;5;67" }
+            medium: if light { "38;5;146" } else { "38;5;68" }
+            high: if light { "38;5;146" } else { "38;5;104" }
+            xhigh: if light { "38;5;176" } else { "38;5;169" }
+            max: if light { "38;5;210" } else { "38;5;203" }
+            bash: if light { "38;5;65" } else { "38;5;72" }
+            logo_pink: "38;5;174"
+            logo_blue: "38;5;67"
+            logo_gold: "38;5;179"
+        }
+    }
+    Palette {
+        light: true
+        text: "38;2;59;63;65"
+        muted: "38;2;103;113;118"
+        dim: "38;2;135;144;149"
+        violet: "38;2;116;89;180"
+        blue: "38;2;47;120;153"
+        green: "38;2;51;126;88"
+        red: "38;2;200;37;61"
+        yellow: "38;2;143;104;2"
+        thinking: "3;38;2;124;134;140"
+        user_bg: "48;2;223;231;236"
+        tool_bg: "48;2;228;229;230"
+        success_bg: "48;2;222;233;225"
+        failure_bg: "48;2;238;226;225"
+        syntax_string: "38;2;164;84;23"
+        syntax_variable: "38;2;40;122;129"
+        off: "38;2;194;200;202"
+        minimal: "38;2;181;196;203"
+        low: "38;2;159;194;213"
+        medium: "38;2;162;183;224"
+        high: "38;2;181;165;232"
+        xhigh: "38;2;229;133;205"
+        max: "38;2;254;116;121"
+        bash: "38;2;64;151;108"
+    }
+}
+
+priv fn tint(text: str, style: str) -> str {
+    if style.is_empty() { return text.clone() }
+    "\x1b[${style}m$text$RESET"
+}
+
+priv struct Run {
+    start: u64
+    end: u64
+    style: str
+}
+
+priv struct Rich {
+    text: str = ""
+    runs: Vec<Run> = []
+}
+
+priv fn put(mut line: Rich, text: str, style: str) {
+    if text.is_empty() { return }
+    let start = line.text.len()
+    line.text.push(text)
+    let n = line.runs.len()
+    if n > 0 && line.runs[n - 1].style == style {
+        line.runs[n - 1].end = line.text.len()
+    } else {
+        line.runs.push(Run { start, end: line.text.len(), style: style.clone() })
+    }
+}
+
+priv fn paint(mut lines: Vec<str>, rich: Rich, width: u64, bg: str) {
+    paint_inset(mut lines, rich, width, bg, 1)
+}
+
+priv fn paint_inset(mut lines: Vec<str>, rich: Rich, width: u64, bg: str, inset: u64) {
+    let pad = if width > inset * 2 { inset } else { 0 }
+    let inner = width - 2 * pad
+    let prefix = if bg.is_empty() { "" } else { "\x1b[${bg}m" }
+    let rows = prose_rows(rich.text, inner)
+    let index: u64 = 0
+    for row in rows {
+        let out = prefix.clone()
+        let remaining = sub(width - pad, if row.width > inner { 1 } else { row.width })
+        if pad > 0 { out.push(" ") }
+        if row.width > inner {
+            // A one-cell terminal cannot display a wide character without wrapping.
+            out.push("�")
+        } else {
+            while index < rich.runs.len() && rich.runs[index].end <= row.start { index += 1 }
+            while index < rich.runs.len() && rich.runs[index].start < row.end {
+                let start = std.num.max(row.start, rich.runs[index].start)
+                let end = std.num.min(row.end, rich.runs[index].end)
+                let style = rich.runs[index].style.clone()
+                if !style.is_empty() { out.push("\x1b[${style}m") }
+                out.push(rich.text[start..end])
+                if !style.is_empty() {
+                    // A wrapped text run carries its foreground up to the next
+                    // hard break, but never leak it onto an unrelated row.
+                    if end == row.end && end < rich.runs[index].end && rich.text.byte(end) != '\n' &&
+                        style.starts_with("38;") {
+                        out.push(repeated(" ", remaining))
+                        remaining = 0
+                    }
+                    out.push(RESET)
+                    out.push(prefix)
+                }
+                if end < rich.runs[index].end { break }
+                index += 1
+            }
+        }
+        // If the separator itself overflowed, its leading color transition
+        // belongs to this row. The following line starts its own style run.
+        if bg.is_empty() && index < rich.runs.len() && rich.runs[index].start == row.end &&
+            row.end < rich.text.len() && rich.text.byte(row.end) == ' ' && rich.runs[index].style.starts_with("38;") {
+            out.push(tint(repeated(" ", sub(width - pad, row.width)), rich.runs[index].style))
+        }
+        if !bg.is_empty() {
+            out.push(repeated(" ", remaining))
+            out.push(RESET)
+        }
+        // Blank text lines take the width of their component in the main
+        // buffer. A bare empty string is reserved for a structural spacer.
+        if out.is_empty() { out.push(" ") }
+        lines.push(out)
+    }
+}
+
+priv fn plain(mut lines: Vec<str>, text: str, style: str, width: u64, bg: str, inset: u64 = 1) {
+    let rich = Rich {}
+    put(mut rich, text, style)
+    paint_inset(mut lines, rich, width, bg, inset)
+}
+
+priv fn blank(width: u64, bg: str) -> str { tint(repeated(" ", width), bg) }

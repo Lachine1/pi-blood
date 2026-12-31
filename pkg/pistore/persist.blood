@@ -1,0 +1,81 @@
+namespace pistore
+
+priv fn stage_rows(file: std.sys.AtomicFile, s: Session, line: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    file.write_all(s.header)?
+    file.write_all("\n")?
+    for entry in s.entries {
+        file.write_all(entry)?
+        file.write_all("\n")?
+    }
+    if line != "" {
+        file.write_all(line)?
+        file.write_all("\n")?
+    }
+}
+
+priv fn publish(temp: std.path.OsPath, move fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
+}
+
+// Publish complete new snapshots with create-exclusive semantics. Only a validated legacy
+// session may replace an existing path, and then only if it has not changed since load().
+priv fn snapshot(s: Session, line: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if s.header == "" { fail Invalid { reason: "Cannot save a session without a header" } }
+    let dir = std.path.parent(s.path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let file = std.sys.AtomicFile.create(s.path, 0o600)?
+    stage_rows(file, s, line) catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e }
+    }
+    if s.state.saved is .Some(previous) {
+        if !s.state.migrated || !unchanged(previous, s.path) {
+            std.sys.AtomicFile.abort(move file)
+            fail Invalid { reason: "Source session changed; reload before migrating" }
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } else {
+        let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
+        let result = try publish(temp, move fd, s.path)
+        std.sys.Fs.remove_os(temp)?
+        if result is .Err(problem) { fail problem }
+    }
+    std.sys.Fs.stat(s.path)?
+}
+
+priv fn same_file(before: std.sys.Stat, after: std.sys.Stat) -> bool {
+    after.kind is .File && before.file_id() == after.file_id() && before.len == after.len && before.modified == after.modified
+}
+
+priv fn unchanged(before: std.sys.Stat, path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(after) { return same_file(before, after) }
+    false
+}
+
+priv fn extend_log(fd: std.os.Fd, saved: std.sys.Stat, line: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let actual = std.sys.Fs.stat_fd(fd)?
+    if actual.len == 0 || !same_file(saved, actual) { fail Invalid { reason: "Session changed; reload before appending" } }
+    let last = std.sys.Fs.read_exact_at(fd, actual.len - 1, 1)?
+    let record_bytes = if last[0] == '\n' { "$line\n" } else { "\n$line\n" }
+    // The caller is a single writer. A positional write cannot recreate a removed file.
+    let _ = std.sys.Fs.write_at(fd, actual.len, record_bytes) catch {
+        e => {
+            std.sys.Fs.truncate(fd, actual.len)?
+            fail e
+        }
+    }
+}
+
+priv fn persist(s: Session, line: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if s.state.saved is .Some(previous) && !s.state.migrated {
+        let fd = std.sys.Fs.open(s.path, .ReadWriteNoFollow)?
+        extend_log(fd, previous, line) catch {
+            e => { std.sys.Fs.close_quiet(move fd); fail e }
+        }
+        std.sys.Fs.close(move fd)?
+        return std.sys.Fs.stat(s.path)?
+    }
+    snapshot(s, line)?
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "piresponses"
+    version: "0.1.0"
+    caps: [.Clock]
+    test_caps: [.Clock, .Net, .Scheduler]
+    deps: [
+        Dep { name: "piwire", caps: [] }
+        Dep { name: "piai", caps: [.Clock], allow_ffi: true }
+    ]
+}

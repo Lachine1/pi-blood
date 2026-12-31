@@ -1,0 +1,31 @@
+namespace piresponses
+
+test "responses complete: cancellation and bad requests stop before opening a connection" {
+    provide { piai.Curl, std.sys.Clock.Fixed } {
+        let req = piwire.Request { api: "openai-responses", model: "o3" }
+        let seen: Vec<str> = []
+        let cancelled = complete(req, { => true }) { e => seen.push(e.clone()) }
+        assert cancelled.stop == "aborted" && cancelled.calls.is_empty()
+        let missing = complete(req, { => false }) { e => seen.push(e.clone()) }
+        assert missing.stop == "error" && missing.error.contains("key")
+        req.api = "other"
+        let unsupported = complete(req, { => false }) { e => seen.push(e.clone()) }
+        assert unsupported.stop == "error" && unsupported.error.contains("API")
+        req.api = "openai-responses"
+        req.api_key = "only-for-validation"
+        req.messages = ["bad"]
+        let malformed = complete(req, { => false }) { e => seen.push(e.clone()) }
+        assert malformed.stop == "error" && !malformed.error.contains(req.api_key)
+        req.messages = []
+        req.base_url = "not-a-url"
+        let polls: u64 = 0
+        let during_post = complete(req, { =>
+            polls += 1
+            polls == 2
+        }) { e => seen.push(e.clone()) }
+        assert during_post.stop == "aborted" && during_post.calls.is_empty()
+        let bad_url = complete(req, { => false }) { e => seen.push(e.clone()) }
+        assert bad_url.stop == "error" && bad_url.error.contains("URL") && !bad_url.error.contains(req.api_key)
+        assert seen.is_empty()
+    }
+}

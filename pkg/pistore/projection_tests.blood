@@ -1,0 +1,93 @@
+namespace pistore
+
+test "pistore projection: resolve a leaf, not all prior records; edits and settings are branch-local" {
+    let s = Session {
+        leaf: "b",
+        entries: [
+            r#"{"type":"model_change","id":"m","parentId":null,"provider":"one","modelId":"start"}"#,
+            r#"{"type":"message","id":"u","parentId":"m","message":{"role":"user","content":"original"}}"#,
+            r#"{"type":"thinking_level_change","id":"t","parentId":"u","thinkingLevel":"high"}"#,
+            r#"{"type":"context_edit","id":"e","parentId":"t","targetId":"u","replacement":{"content":"edited"}}"#,
+            r#"{"type":"message","id":"a","parentId":"e","message":{"role":"assistant","content":[],"provider":"two","model":"later"}}"#,
+            r#"{"type":"branch_summary","id":"b","parentId":"u","fromId":"a","summary":"switched","timestamp":"1970-01-01T00:00:01.234Z"}"#,
+        ]
+    }
+    let a = project(s, "a")
+    assert a.error == ""
+    assert a.messages.len() == 2
+    assert piwire.text(a.messages[0]) == "edited"
+    assert piwire.role(a.messages[1]) == .Assistant
+    assert a.model == "later" && a.provider == "two" && a.thinking == "high"
+    let b = project(s, "")
+    assert b.error == ""
+    assert b.messages.len() == 2
+    assert piwire.text(b.messages[0]) == "original"
+    assert piwire.field(b.messages[1], "role") == "branchSummary"
+    assert piwire.field(b.messages[1], "fromId") == "a"
+    assert piwire.field(b.messages[1], "summary") == "switched"
+    assert piwire.raw(b.messages[1], "timestamp") == "1234"
+    assert b.model == "start" && b.provider == "one" && b.thinking == "off"
+    assert s.leaf == "b"
+    assert project(s, "absent").error != ""
+}
+
+test "pistore projection: newest compaction only, checkpoint before retained turns, then tail" {
+    let s = Session {
+        leaf: "z",
+        entries: [
+            r#"{"type":"thinking_level_change","id":"t","parentId":null,"thinkingLevel":"medium"}"#,
+            r#"{"type":"message","id":"a","parentId":"t","message":{"role":"assistant","provider":"p","model":"m","content":[]}}"#,
+            r#"{"type":"message","id":"u","parentId":"a","message":{"role":"user","content":"old"}}"#,
+            r#"{"type":"message","id":"s","parentId":"u","message":{"role":"system","content":"old checkpoint"}}"#,
+            r#"{"type":"compaction","id":"c","parentId":"s","firstKeptEntryId":"u","summary":"old summary","tokensBefore":200}"#,
+            r#"{"type":"custom","id":"meta","parentId":"c","customType":"hidden","data":{"score":12}}"#,
+            r#"{"type":"custom_message","id":"x","parentId":"meta","customType":"note","content":"hello","display":false,"details":{"n":1},"timestamp":"1970-01-01T01:00:20+01:00"}"#,
+            r#"{"type":"compaction","id":"d","parentId":"x","summary":"only summary","tokensBefore":456,"firstKeptEntryId":"u","systemMessage":{"role":"system","content":"checkpoint"}}"#,
+            r#"{"type":"context_edit","id":"e","parentId":"d","targetId":"u","replacement":{"content":"changed"}}"#,
+            r#"{"type":"message","id":"z","parentId":"e","message":{"role":"user","content":"tail"}}"#,
+        ]
+    }
+    let p = project(s, "")
+    assert p.error == ""
+    assert p.messages.len() == 5
+    assert piwire.text(p.messages[0]) == "checkpoint"
+    assert piwire.field(p.messages[1], "role") == "compactionSummary"
+    assert piwire.field(p.messages[1], "summary") == "only summary"
+    assert piwire.raw(p.messages[1], "tokensBefore") == "456"
+    assert piwire.text(p.messages[2]) == "changed"
+    assert piwire.field(p.messages[3], "role") == "custom"
+    assert piwire.field(p.messages[3], "customType") == "note"
+    assert piwire.raw(p.messages[3], "display") == "false"
+    assert piwire.raw(p.messages[3], "details") == r#"{"n":1}"#
+    assert piwire.raw(p.messages[3], "timestamp") == "20000"
+    assert piwire.text(p.messages[4]) == "tail"
+    assert p.thinking == "medium" && p.provider == "p" && p.model == "m"
+}
+
+test "pistore projection: latest edit replaces only content and null omits; handle old null messages" {
+    let s = Session {
+        leaf: "j",
+        entries: [
+            r#"{"type":"message","id":"s","parentId":null,"message":{"role":"system"}}"#,
+            r#"{"type":"message","id":"u","parentId":"s","message":{"role":"user","content":null}}"#,
+            r#"{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","usage":{"totalTokens":11},"content":[]}}"#,
+            r#"{"type":"message","id":"r","parentId":"a","message":{"role":"toolResult","toolCallId":"42","isError":true,"content":[]}}"#,
+            r#"{"type":"context_edit","id":"h","parentId":"r","targetId":"a","replacement":null}"#,
+            r#"{"type":"context_edit","id":"i","parentId":"h","targetId":"a","replacement":{"content":"restored"}}"#,
+            r#"{"type":"context_edit","id":"j","parentId":"i","targetId":"r","replacement":{"content":"short"}}"#,
+        ]
+    }
+    let hidden = project(s, "h")
+    assert hidden.messages.len() == 3
+    assert piwire.raw(hidden.messages[0], "content") == piwire.quote("")
+    assert piwire.raw(hidden.messages[1], "content") == "[]"
+    assert piwire.role(hidden.messages[2]) == .ToolResult
+    let p = project(s, "")
+    assert p.messages.len() == 4
+    assert piwire.raw(p.messages[2], "content") == r#"[{"type":"text","text":"restored"}]"#
+    assert piwire.raw(p.messages[2], "usage") == r#"{"totalTokens":11}"#
+    assert piwire.raw(p.messages[3], "content") == r#"[{"type":"text","text":"short"}]"#
+    assert piwire.field(p.messages[3], "toolCallId") == "42"
+    assert piwire.flag(p.messages[3], "isError")
+    assert !s.entries[2].contains("restored")
+}

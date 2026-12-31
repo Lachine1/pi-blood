@@ -1,0 +1,22 @@
+namespace piresponses
+
+/// Stream one stateless Responses API request. The caller owns the turn, the
+/// outer assistant message and tool execution. No callbacks outlive this call.
+pub fn complete(req: piwire.Request, cancelled: () -> bool, emit: str -> ()) -> piwire.Answer needs { std.sys.Clock, piai.Curl } {
+    if cancelled() { return piwire.aborted() }
+    if req.api != "openai-responses" { return piwire.failure("Unsupported provider API") }
+    if req.api_key.is_empty() && !req.base_url.starts_with("http://") { return piwire.failure("Missing provider API key") }
+    let body = request_body(req)
+    if body.is_empty() { return piwire.failure("Invalid Responses model, messages, tools or reasoning effort") }
+    let request = make_post(req, move body)
+    let s = Stream {}
+    let decoder = piai.Sse.new()
+    // post owns cancellation while it polls curl. Check again at EOF before
+    // committing any tools, including when the last frame lacks a blank line.
+    let response = piai.post(request, cancelled) { bytes => feed(mut s, mut decoder, bytes, false, emit) }
+    let aborted = response.aborted || cancelled()
+    if !aborted && response.error.is_empty() && !s.done {
+        let _ = feed(mut s, mut decoder, "", true, emit)
+    }
+    finish_checked(s, aborted || cancelled(), response.error, cancelled, emit)
+}

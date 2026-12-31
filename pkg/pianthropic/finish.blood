@@ -1,0 +1,95 @@
+namespace pianthropic
+
+// Reject ambiguous JSON at all object depths, including escaped aliases of a
+// key. Inputs to this walk have a small depth bound enforced by Doc.parse_with.
+priv fn unique_keys(node: std.json.DocNode) -> bool {
+    if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            if !unique_keys(item) { return false }
+        }
+    } else if node.is_object() {
+        let keys: Vec<str> = []
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            if !unique_keys(f.value) { return false }
+            keys.push(f.key_str())
+        }
+        keys.sort()
+        for i in 1..keys.len() {
+            if keys[i] == keys[i - 1] { return false }
+        }
+    }
+    true
+}
+
+priv fn checked_call(b: Block) -> Option<piwire.Call> {
+    let doc = std.json.Doc.parse_with(b.value, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() || !unique_keys(root) { return .None }
+    .Some(piwire.Call { id: b.id.clone(), name: b.name.clone(), args: root.encode() })
+}
+
+priv fn validate(s: Stream, response: piai.Response, mut calls: Vec<piwire.Call>) -> str {
+    if !s.error.is_empty() { return s.error.clone() }
+    if !response.error.is_empty() { return response.error.clone() }
+    if !s.started { return "Anthropic stream ended without message_start" }
+    if !s.done { return "Anthropic stream ended before message_stop" }
+    if s.stop.is_empty() { return "Anthropic stream ended without a stop reason" }
+    for b in s.blocks {
+        if !b.closed { return "Anthropic stream ended with an open content block" }
+        if b.kind != .Tool || s.stop == "length" { continue }
+        if s.stop != "toolUse" { return "Unexpected Anthropic tool call without tool_use stop reason" }
+        let .Some(call) = checked_call(b) else { return "Invalid or incomplete Anthropic tool arguments" }
+        calls.push(call)
+    }
+    if s.stop == "toolUse" && calls.is_empty() { return "Anthropic tool_use stop without a tool call" }
+    ""
+}
+
+priv fn finish(s: Stream, response: piai.Response, cancelled: () -> bool, emit: str -> ()) -> piwire.Answer {
+    let out = piwire.Answer { stop: s.stop.clone(), usage: usage_json(s.usage) }
+    let aborted = s.aborted || response.aborted || cancelled()
+    if !aborted { out.error = validate(s, response, mut out.calls) }
+    if !aborted && out.error.is_empty() && !out.calls.is_empty() {
+        // No executable event until every sibling, block_stop, stop reason
+        // and message_stop is accounted for. Never repair partial JSON.
+        let call: u64 = 0
+        for i in 0..s.blocks.len() {
+            if s.blocks[i].kind != .Tool { continue }
+            if cancelled() {
+                aborted = true
+                break
+            }
+            emit("{\"type\":\"toolcall_end\",\"contentIndex\":$i,\"toolCall\":${piwire.call_json(out.calls[call])}}")
+            call += 1
+        }
+    }
+    if aborted || cancelled() {
+        out.stop = "aborted"
+        out.error = "Operation aborted"
+    } else if !out.error.is_empty() { out.stop = "error" }
+    if !out.error.is_empty() { out.calls.clear() }
+    let content: Vec<str> = []
+    let call: u64 = 0
+    for b in s.blocks {
+        match b.kind {
+            .Text => {
+                out.text.push(b.value)
+                content.push(piwire.text_block(b.value))
+            }
+            .Thinking | .Redacted => {
+                out.thinking.push(b.value)
+                let redacted = if b.kind == .Redacted { ",\"redacted\":true" } else { "" }
+                content.push("{\"type\":\"thinking\",\"thinking\":${piwire.quote(b.value)},\"thinkingSignature\":${piwire.quote(b.signature)}$redacted}")
+            }
+            .Tool => {
+                if call >= out.calls.len() { continue }
+                content.push(piwire.call_json(out.calls[call]))
+                call += 1
+            }
+        }
+    }
+    out.content = piwire.array(content)
+    out
+}

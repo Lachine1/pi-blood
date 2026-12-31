@@ -1,0 +1,36 @@
+namespace piai
+
+/// Execute one streaming Chat Completions request. The caller owns the outer
+/// assistant message, turn lifecycle, and tool execution, including cancellation.
+pub fn complete(req: piwire.Request, cancelled: () -> bool, emit: str -> ()) -> piwire.Answer needs { std.sys.Clock, Curl } {
+    if cancelled() { return piwire.aborted() }
+    if req.api != "openai-completions" { return piwire.failure("Unsupported provider API") }
+    let base = if req.base_url.is_empty() && req.provider == "openai" { "https://api.openai.com/v1" } else { req.base_url.clone() }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let url = "${base[..end]}/chat/completions"
+    let local = !req.base_url.is_empty() && base.starts_with("http://")
+    if req.api_key.is_empty() && !local { return piwire.failure("Missing provider API key") }
+    let body = request_body(req)
+    if body.is_empty() { return piwire.failure("Invalid Chat Completions model, messages or tools") }
+    let headers: Vec<Header> = [
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "Accept", value: "text/event-stream" }
+    ]
+    if !req.api_key.is_empty() { headers.push(Header { name: "Authorization", value: "Bearer ${req.api_key}" }) }
+    let request = Post { url, body, headers, timeout_ms: req.timeout_ms, retries: req.retries, allow_loopback_http: local }
+    let decoder = Sse.new()
+    let chat = Chat { provider: req.provider.clone() }
+    let response = post(request, cancelled) { bytes => feed_chat(mut chat, mut decoder, bytes, false, emit) }
+    let aborted = response.aborted || cancelled()
+    if !aborted && response.error.is_empty() && !chat.done {
+        let _ = feed_chat(mut chat, mut decoder, "", true, emit)
+    }
+    // Both EOF decoding and toolcall_end can invoke a consumer that cancels.
+    // The return value is the authority to run tools, not a streamed preview.
+    let out = finish_chat(chat, aborted || cancelled(), response.error) { frame =>
+        if !cancelled() { emit(frame) }
+    }
+    if cancelled() && out.stop != "aborted" { return piwire.aborted() }
+    out
+}

@@ -1,0 +1,114 @@
+namespace pi
+
+priv fn resize(mut app: App, clock: u64) needs { std.sys.Tty, std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open("/dev/stdin", .Read) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sz = std.sys.Tty.winsize(fd) catch { std.sys.IoError { .. } => return }
+    if sz.cols == 0 || sz.rows == 0 { return }
+    let w = std.num.min<u64>(sz.cols.to_u64(), 1024)
+    let h = std.num.min<u64>(sz.rows.to_u64(), 512)
+    if w != app.width || h != app.height {
+        if app.last_draw != 0 && app.fragment.len() == 0 && piui.request_cursor(mut app.ui) {
+            // The regular event loop accepts the reply, along with ordinary
+            // keystrokes. Never synchronously read, sleep, or query mid-paste.
+            app.cursor_deadline = clock + 50000000
+            output(mut app, "\x1b[6n")
+        }
+        app.width = w
+        app.height = h
+        app.dirty = true
+    }
+}
+
+priv fn redraw(mut app: App, force: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+    if !app.terminal { return }
+    let t = std.sys.Clock.now()
+    if force || t - app.last_size >= 100000000 {
+        resize(mut app, t)
+        app.last_size = t
+    }
+    if !force && t < app.cursor_deadline && piui.awaiting_cursor(app.ui) { return }
+    if !force && (!app.dirty || t - app.last_draw < 16000000) && (app.agent.phase == .Idle || t - app.last_draw < 90000000) { return }
+    let frame = piui.draw(mut app.ui, app.width, app.height)
+    output(mut app, frame)
+    app.last_draw = t
+    app.dirty = false
+}
+
+priv fn actions(mut app: App, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let burst = piui.begin_burst(mut app.ui, text, std.sys.Clock.now() / 1000000)
+    app.dirty = true
+    while !app.quit && app.error.is_empty() {
+        let .Some(command) = piui.next_action(mut app.ui, mut burst) else { break }
+        if command == "exit" {
+            app.quit = true
+            return
+        }
+        if command == "abort" {
+            app.interrupt = true
+            if !app.agent.steering.is_empty() || !app.agent.follow.is_empty() { piagent.clear_pending(mut app.agent) }
+        } else if command.starts_with("command:") {
+            let value = command[8..].clone()
+            if !extension_command(mut app, value) { slash(mut app, value) }
+        } else if command.starts_with("submit:!") {
+            let excluded = command.starts_with("submit:!!")
+            let body = if excluded { command[9..].trim() } else { command[8..].trim() }
+            let why = schedule_shell(mut app, UserBash { active: true, command: body, excluded, has_exclusion: true })
+            if !why.is_empty() { notice(mut app, why) }
+        } else if command.starts_with("submit:") { begin(mut app, command[7..].clone()) }
+        else if command.starts_with("steer:") || command.starts_with("follow:") {
+            let follow = command.starts_with("follow:")
+            let value = if follow { command[7..].clone() } else { command[6..].clone() }
+            if app.agent.phase == .Idle { begin(mut app, value) }
+            else { piagent.enqueue(mut app.agent, value, follow) }
+        }
+        // Later keys in this same read must observe a successful switch,
+        // a failed switch, or a newly queued submission before they act.
+        flush(mut app)
+    }
+}
+
+priv fn accept_input(mut app: App, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    if app.opts.mode == "rpc" {
+        let lines = if bytes.len() == 0 { app.frames.finish() } else { app.frames.feed(bytes) }
+        for line in lines {
+            rpc(mut app, line)
+            flush(mut app)
+            if !app.error.is_empty() { return }
+        }
+        return
+    }
+    app.fragment.push_bytes(bytes)
+    let at = std.bytes.utf8_rewind_incomplete(app.fragment.view_of(), app.fragment.len())
+    let complete = std.text.from_utf8_lossy(app.fragment.view_of()[..at])
+    let tail = app.fragment.view_of()[at..].to_vec()
+    app.fragment.clear()
+    app.fragment.push_bytes(tail)
+    if !complete.is_empty() { actions(mut app, complete) }
+    app.last_input = std.sys.Clock.now()
+}
+
+priv fn pump(mut app: App, signals: std.sys.SignalWatcher, wait_ms: i32)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Process } {
+    if app.quit || !app.error.is_empty() { return }
+    if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(sig) {
+        app.interrupt = true
+        if sig != .Int || !app.terminal || app.agent.phase == .Idle {
+            app.signalled = if sig == .Int { 130 } else if sig == .Hup { 129 } else { 143 }
+            app.quit = true
+        }
+    }
+    if (!app.terminal && app.opts.mode != "rpc") || app.eof || app.quit { return }
+    if std.os.term_poll(0, std.os.POLLIN, wait_ms) > 0 {
+        let bytes = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in_max(mut bytes, 65536) catch {
+            e => { app.error = "stdin: ${e.kind.message()}"; return }
+        }
+        if count == 0 { app.eof = true }
+        accept_input(mut app, bytes.view_of())
+    } else if app.terminal && app.last_input > 0 && std.sys.Clock.now() - app.last_input >= 12000000 {
+        app.last_input = 0
+        actions(mut app, "")
+    }
+    redraw(mut app, false)
+}

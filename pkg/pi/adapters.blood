@@ -1,0 +1,43 @@
+// One native streaming interface across the API families. Dispatch by API rather than
+// provider label: an OpenAI-compatible proxy is not necessarily called "openai".
+namespace pi
+
+priv fn inference(req: piwire.Request, script: str, cancelled: () -> bool, emit: str -> ()) -> piwire.Answer
+    needs { std.sys.Clock, piai.Curl } {
+    if cancelled() { return piwire.aborted() }
+    let answer = match req.api {
+        "faux" if req.provider == "portfixture" && req.model == "offline" => piagent.faux(req.messages, script, emit)
+        "openai-completions" => piai.complete(req, cancelled, emit)
+        "openai-responses" => piresponses.complete(req, cancelled, emit)
+        "anthropic-messages" => pianthropic.complete(req, cancelled, emit)
+        _ => piwire.failure("Unsupported provider API. Choose openai-completions, openai-responses or anthropic-messages.")
+    }
+    if cancelled() && answer.stop != "aborted" { return piwire.aborted() }
+    answer
+}
+
+// An MCP config may launch executable code. It must be opted into explicitly by the
+// invoking environment; neither a prompt nor a cwd-relative .pi/mcp.json can supply it.
+priv fn add_mcp(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !picli.may_use_mcp(app.opts) { return }
+    let path = std.sys.Env.var("PI_BLOOD_MCP_CONFIG") ?? ""
+    if path.is_empty() { return }
+    if !std.path.is_abs(path) {
+        app.error = "PI_BLOOD_MCP_CONFIG must be an absolute path to a trusted JSON file"
+        return
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) catch {
+        e => { app.error = "Cannot read the requested MCP configuration: ${e.kind.message()}"; return }
+    }
+    let config = bytes.to_str() ?? ""
+    if config.trim().is_empty() { app.error = "MCP configuration must be a non-empty UTF-8 document"; return }
+    let catalog = pimcp.discover(config, app.opts.cwd, { => false })
+    if !catalog.error.is_empty() { app.error = std.text.escape_term_hazards(catalog.error); return }
+    for schema in catalog.schemas {
+        let tool = piwire.field(schema, "name")
+        if !picli.permits(app.opts, tool) { continue }
+        app.extras.push(schema.clone())
+        app.agent.tools.push(schema.clone())
+    }
+    app.mcp = config
+}

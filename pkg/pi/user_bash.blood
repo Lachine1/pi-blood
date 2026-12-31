@@ -1,0 +1,86 @@
+// Explicit interactive ! / !! or RPC bash commands. A user command is not an
+// assistant tool request. Keep its id, output and cancellation separate.
+namespace pi
+
+priv struct UserBash {
+    active: bool = false
+    id: str = ""
+    command: str = ""
+    excluded: bool = false
+    has_exclusion: bool = false
+}
+
+priv fn schedule_shell(mut app: App, job: UserBash) -> str {
+    if app.shell.active || app.compact.active || app.agent.phase != .Idle { return "Busy: finish the current operation first" }
+    if !app.opts.tools.contains("bash") { return "Bash is disabled by the tool selection" }
+    if job.command.trim().is_empty() || job.command.contains("\0") { return "Expected a non-empty Bash command" }
+    app.shell = job.clone()
+    app.interrupt = false
+    ""
+}
+
+priv fn shell_result(mut app: App, job: UserBash, result: pishell.Outcome) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !result.error.is_empty() { return fail_command(result.error) }
+    let fields = "\"output\":${piwire.quote(result.text)},\"cancelled\":${result.cancelled},\"truncated\":${result.truncated}"
+    if result.exit_code >= 0 { fields.push(",\"exitCode\":${result.exit_code}") }
+    if !result.full_path.is_empty() { fields.push(",\"fullOutputPath\":${piwire.quote(result.full_path)}") }
+    if !result.full_output_error.is_empty() { fields.push(",\"fullOutputError\":${piwire.quote(result.full_output_error)}") }
+    let excluded = if job.has_exclusion { ",\"excludeFromContext\":${job.excluded}" } else { "" }
+    let msg = "{\"role\":\"bashExecution\",\"command\":${piwire.quote(job.command)},$fields,\"timestamp\":${now()}$excluded}"
+    persist(mut app, "{\"type\":\"message\",\"message\":$msg}")
+    if !app.error.is_empty() { return fail_command(app.error) }
+    if app.terminal { piui.observe(mut app.ui, "{\"type\":\"message_end\",\"message\":$msg}"); app.dirty = true }
+    app.agent.messages.push(msg)
+    ok("{$fields}")
+}
+
+priv fn user_shell(mut app: App, signals: std.sys.SignalWatcher)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let job = app.shell.clone()
+    let cwd = app.opts.cwd.clone()
+    let scratch = app.scratch.clone()
+    let key = if job.id.is_empty() { "" } else { ",\"id\":${job.id}" }
+    if app.terminal {
+        let message = "{\"role\":\"bashExecution\",\"command\":${piwire.quote(job.command)},\"excludeFromContext\":${job.excluded}}"
+        notify(mut app, r#"{"type":"agent_start"}"#)
+        notify(mut app, "{\"type\":\"message_start\",\"message\":$message}")
+    }
+    let stop = std.sync.Atomic.new(app.interrupt)
+    let pipe = std.sync.Channel.new<str>(16)
+    let result = scope {
+        let task = fork {
+            defer std.sync.Channel.close(pipe)
+            pishell.bash(job.command, cwd, scratch, { => stop.load(.Acquire) }) { chunk =>
+                let _ = pipe.send(chunk.clone())
+            }
+        }
+        let finished = false
+        while !finished {
+            let packet = pipe.recv_timeout(10000000)
+            match move packet {
+                .Ok(text) => {
+                    if !app.quit {
+                        let data = piwire.quote(text)
+                        notify(mut app, "{\"type\":\"bash_execution_update\"$key,\"delta\":$data}")
+                    }
+                }
+                .Err(.Closed) => finished = true
+                .Err(.Timeout) => ()
+            }
+            if !finished && stopped(mut app, signals) { stop.store(true, .Release) }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release(move pipe)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    app.shell = UserBash {}
+    app.interrupt = false
+    let reply = shell_result(mut app, job, result)
+    if app.terminal {
+        notify(mut app, r#"{"type":"agent_end"}"#)
+        if !reply.error.is_empty() { notice(mut app, reply.error) }
+    } else {
+        let line = response(job.id, "bash", reply)
+        output(mut app, "$line\n")
+    }
+}

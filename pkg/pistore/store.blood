@@ -1,0 +1,125 @@
+namespace pistore
+
+priv const HEADER_LIMIT: u64 = 1_048_576
+
+priv fn open_lines(path: str, discovery: bool) -> (std.io.FdLineReader, std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let info = std.sys.Fs.stat_fd(fd) catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    if !(info.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(.Invalid, path)
+    }
+    let opts = std.io.Options {
+        max_line_bytes: if discovery { HEADER_LIMIT } else { info.len },
+        buffer_bytes: if discovery { 4096 } else { 65536 }
+    }
+    let lines = std.io.FdLineReader.new(move fd, path, opts)
+    (move lines, info)
+}
+
+priv fn next_line(mut lines: std.io.FdLineReader) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let n = lines.line()
+    lines.next_line() catch {
+        std.Malformed { .. } => fail Invalid { reason: "Invalid UTF-8 on line $n" }
+        std.io.TooLong { .. } => fail Invalid { reason: "Session line $n exceeds the read limit" }
+        _ => ?
+    }
+}
+
+priv fn read_header(mut lines: std.io.FdLineReader, discovery: bool) -> (Session, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let scanned: u64 = 0
+    while next_line(mut lines)? is .Some(line) {
+        if discovery {
+            scanned += line.len()
+            if scanned > HEADER_LIMIT { fail Invalid { reason: "Session header exceeds discovery limit" } }
+            scanned += 1
+        }
+        if line.trim() == "" { continue }
+        let doc = record(line)?
+        let id = field(doc, "id")
+        if field(doc, "type") != "session" || id == "" {
+            fail Invalid { reason: "Expected a session header with an id" }
+        }
+        let version: u64 = if has(doc, "version") { member(doc, "version").as_u64() ?? 0 } else { 1 }
+        if version < 1 || version > 3 { fail Invalid { reason: "Unsupported session version" } }
+        let cwd = field(doc, "cwd")
+        if version < 3 { put(mut doc, "version", std.json.Value.from_u64(3)) }
+        let header = if version < 3 { doc.encode() } else { line.clone() }
+        return (Session { id, cwd, header }, version)
+    }
+    fail Invalid { reason: "Empty session file" }
+}
+
+// Legacy indexes count the header as row zero. Do not renumber ids on an already-linked
+// unversioned log. The source file stays untouched until a successful append commits v3.
+priv fn migrate(s: Session, mut doc: std.json.Value, version: u64)
+    needs { std.sys.Random } fails { Invalid } {
+    if version == 1 {
+        if !has(doc, "id") { put(mut doc, "id", .Str(new_entry_id(s)?)) }
+        if !has(doc, "parentId") { put(mut doc, "parentId", parent_value(s.leaf)) }
+        if field(doc, "type") == "compaction" && has(doc, "firstKeptEntryIndex") {
+            let n = member(doc, "firstKeptEntryIndex").as_u64() ?? 0
+            if n == 0 || n > s.entries.len() { fail Invalid { reason: "Invalid legacy compaction index" } }
+            doc = without(doc, "firstKeptEntryIndex")
+            put(mut doc, "firstKeptEntryId", .Str(entry_id(s.entries[n - 1])))
+        }
+    }
+    if field(doc, "type") == "message" {
+        let msg = member(doc, "message")
+        if field(msg, "role") == "hookMessage" {
+            put(mut msg, "role", .Str("custom"))
+            put(mut doc, "message", msg)
+        }
+    }
+}
+
+priv fn restore(mut s: Session, move line: str, version: u64)
+    needs { std.sys.Random } fails { Invalid } {
+    let doc = record(line)?
+    if version < 3 { migrate(s, mut doc, version)? }
+    validate_payload(doc)?
+    let id = field(doc, "id")
+    if id == "" || contains_id(s, id) { fail Invalid { reason: "Missing or duplicate entry id" } }
+    let parent = member(doc, "parentId")
+    if !has(doc, "parentId") || (!parent.is_null() && !contains_id(s, parent.as_str() ?? "")) {
+        fail Invalid { reason: "Entry $id has a missing or invalid parent" }
+    }
+    let kind = field(doc, "type")
+    if kind == "compaction" {
+        let first = field(doc, "firstKeptEntryId")
+        if first != id { let _ = ancestor(s, parent.as_str() ?? "", first)? }
+    } else if kind == "context_edit" {
+        let _ = ancestor(s, parent.as_str() ?? "", field(doc, "targetId"))?
+    }
+    let stored = if version < 3 { doc.encode() } else { line }
+    remember(mut s, stored, id)
+}
+
+priv fn read_session(path: str) -> Session needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
+    let (lines, stat) = open_lines(path, false)?
+    defer std.io.FdLineReader.close_quiet(move lines)
+    let (s, version) = read_header(mut lines, false)?
+    s.path = path.clone()
+    s.state.saved = .Some(stat)
+    s.state.migrated = version < 3
+    while next_line(mut lines)? is .Some(line) {
+        if line.trim() == "" { continue }
+        restore(mut s, line, version) catch {
+            Invalid { reason } => fail Invalid { reason: "Line ${lines.line() - 1}: $reason" }
+        }
+    }
+    s
+}
+
+/// Load strictly and read-only. Never repair a malformed tail or replace an unreadable file.
+pub fn load(path: str) -> Session needs { std.sys.Fs, std.sys.Random } {
+    read_session(path) catch {
+        Invalid { reason } => Session { path: path.clone(), error: "Invalid session $path: $reason" }
+        std.sys.IoError { kind, .. } => Session { path: path.clone(), error: "Cannot read session $path: ${kind.message()}" }
+    }
+}

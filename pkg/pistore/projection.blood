@@ -1,0 +1,133 @@
+namespace pistore
+
+priv fn epoch_ms(timestamp: str) -> std.json.Value {
+    let time = std.time.parse_rfc3339(timestamp) catch { std.Malformed { .. } => return .Null }
+    std.json.Value.from_i64(time.ns / 1_000_000)
+}
+
+priv fn summary_message(doc: std.json.Value, role: str, key: str) -> str {
+    let message = object()
+    put(mut message, "role", .Str(role.clone()))
+    put(mut message, "summary", member(doc, "summary"))
+    if has(doc, key) { put(mut message, key, member(doc, key)) }
+    put(mut message, "timestamp", epoch_ms(field(doc, "timestamp")))
+    message.encode()
+}
+
+priv fn custom_message(doc: std.json.Value) -> std.json.Value {
+    let message = object()
+    put(mut message, "role", .Str("custom"))
+    put(mut message, "customType", member(doc, "customType"))
+    let content = member(doc, "content")
+    if content.is_null() { content = .List(std.buf.new()) }
+    put(mut message, "content", content)
+    if has(doc, "display") { put(mut message, "display", member(doc, "display")) }
+    if has(doc, "details") { put(mut message, "details", member(doc, "details")) }
+    put(mut message, "timestamp", epoch_ms(field(doc, "timestamp")))
+    message
+}
+
+priv fn edit_content(role: str, move value: std.json.Value) -> std.json.Value {
+    if role == "assistant" || role == "toolResult" {
+        if value.as_str() is .Some(text) {
+            let block = object()
+            put(mut block, "type", .Str("text"))
+            put(mut block, "text", .Str(text))
+            return .List(std.buf.one(block))
+        }
+    }
+    value
+}
+
+priv fn projection_message(move message: std.json.Value, edit: Option<std.json.Value>) -> str {
+    let role = field(message, "role")
+    if edit is .Some(replacement) {
+        if replacement.is_null() { return "" }
+        if role == "user" || role == "assistant" || role == "toolResult" || role == "custom" {
+            put(mut message, "content", edit_content(role, member(replacement, "content")))
+        }
+    }
+    if !has(message, "content") || (message.get_view("content") is .Some(c) && c.is_null()) {
+        if role == "system" { put(mut message, "content", .Str("")) }
+        if role == "user" || role == "assistant" || role == "toolResult" {
+            put(mut message, "content", .List(std.buf.new()))
+        }
+    }
+    message.encode()
+}
+
+// Walk leaf-to-root: the first edit seen for a target wins. Keep reading settings beyond
+// the compaction boundary; the checkpoint replaces pre-compaction system messages only.
+priv fn projection(s: Session, leaf: str) -> Projection fails { Invalid } {
+    let path = path_indices(s, leaf)?
+    let out = Projection {}
+    let edits: Map<str, std.json.Value> = []
+    let found_model = false
+    let found_thinking = false
+    let summary = ""
+    let summary_id = ""
+    let checkpoint = ""
+    let first_kept = ""
+    let retained = true
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let doc = record(s.entries[path[i]])?
+        let kind = field(doc, "type")
+        let id = field(doc, "id")
+        if kind == "thinking_level_change" && !found_thinking {
+            out.thinking = field(doc, "thinkingLevel")
+            found_thinking = true
+        } else if kind == "model_change" && !found_model {
+            out.provider = field(doc, "provider")
+            out.model = field(doc, "modelId")
+            found_model = true
+        }
+        if kind == "message" {
+            let msg = member(doc, "message")
+            let role = field(msg, "role")
+            if role == "" { fail Invalid { reason: "Missing message role at entry $id" } }
+            if role == "assistant" && !found_model {
+                out.provider = field(msg, "provider")
+                out.model = field(msg, "model")
+                found_model = true
+            }
+            if retained && !(role == "system" && summary != "") {
+                let text = projection_message(msg, edits.get_cloned(id))
+                if text != "" { out.messages.push(text); out.origins.push(id.clone()) }
+            }
+        } else if retained {
+            if kind == "context_edit" {
+                let target = field(doc, "targetId")
+                if !edits.contains(target) { edits.insert(target, member(doc, "replacement")) }
+            } else if kind == "custom_message" {
+                let text = projection_message(custom_message(doc), edits.get_cloned(id))
+                if text != "" { out.messages.push(text); out.origins.push(id.clone()) }
+            } else if kind == "branch_summary" && field(doc, "summary") != "" {
+                out.messages.push(summary_message(doc, "branchSummary", "fromId"))
+                out.origins.push(id.clone())
+            } else if kind == "compaction" && summary == "" {
+                summary_id = id.clone()
+                summary = summary_message(doc, "compactionSummary", "tokensBefore")
+                first_kept = field(doc, "firstKeptEntryId")
+                let system = member(doc, "systemMessage")
+                if system.is_object() { checkpoint = system.encode() }
+            }
+        }
+        if summary != "" && (first_kept == id || first_kept == "") { retained = false }
+    }
+    if summary != "" {
+        if retained { fail Invalid { reason: "Compaction refers to a missing retained entry $first_kept" } }
+        out.messages.push(summary)
+        out.origins.push(summary_id.clone())
+        if checkpoint != "" { out.messages.push(checkpoint); out.origins.push(summary_id) }
+    }
+    out.messages.reverse()
+    out.origins.reverse()
+    out
+}
+
+/// Pi messages for the specified entry, or the active leaf when leaf is empty.
+pub fn project(s: Session, leaf: str) -> Projection {
+    projection(s, leaf) catch { Invalid { reason } => Projection { error: reason } }
+}

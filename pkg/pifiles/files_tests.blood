@@ -1,0 +1,169 @@
+// Pi v1.12.0: tools.test.ts, edit-tool-legacy-input.test.ts and ai/test/validation.test.ts.
+namespace pifiles
+
+priv fn invoke(name: str, args: str, cwd: str) -> piwire.ToolResult needs { std.sys.Fs } {
+    let call = piwire.Call { id: "tool-1", name: name.clone(), args: args.clone() }
+    run(call, cwd, { => false }, { _ => () })
+}
+
+priv fn read_at_path(path: str, cwd: str) -> piwire.ToolResult needs { std.sys.Fs } {
+    invoke("read", "{\"path\":${piwire.quote(path)}}", cwd)
+}
+
+priv fn replace_at_path(path: str, old: str, next: str, cwd: str) -> piwire.ToolResult needs { std.sys.Fs } {
+    let args = "{\"path\":${piwire.quote(path)},\"oldText\":${piwire.quote(old)},\"newText\":${piwire.quote(next)}}"
+    invoke("edit", args, cwd)
+}
+
+test "files: schemas advertise exact tools, edits array only, optional numeric range" {
+    let names: Vec<str> = ["read", "write", "edit"]
+    for name in names {
+        let spec = schema(name)
+        assert piwire.field(spec, "name") == name
+        assert !piwire.field(spec, "description").is_empty()
+        assert piwire.field(piwire.raw(spec, "constrainedSampling"), "strict") == "prefer"
+        let params = piwire.raw(spec, "parameters")
+        assert piwire.field(params, "type") == "object"
+        let props = piwire.raw(params, "properties")
+        assert piwire.field(piwire.raw(props, "path"), "type") == "string"
+        if name == "edit" {
+            assert piwire.raw(props, "oldText") == ""
+            assert piwire.raw(props, "newText") == ""
+            assert piwire.raw(params, "required") == r#"["path","edits"]"#
+            assert piwire.raw(piwire.raw(piwire.raw(props, "edits"), "items"), "required") == r#"["oldText","newText"]"#
+        }
+        if name == "read" {
+            assert piwire.raw(params, "required") == r#"["path"]"#
+            assert piwire.field(piwire.raw(props, "offset"), "type") == "number"
+            assert piwire.field(piwire.raw(props, "limit"), "type") == "number"
+        }
+        if name == "write" { assert piwire.raw(params, "required") == r#"["path","content"]"# }
+    }
+    assert schema("bash") == ""
+}
+
+test "files: error paths name the bad field, and malformed calls cannot write" {
+    provide { std.sys.MemFs } {
+        let result = invoke("read", r#"{"path":"a","offset":"oops"}"#, ".")
+        assert result.is_error
+        assert result.text == "Validation failed for tool \"read\":\n  - offset: expected number, got string\n\nReceived arguments:\n{\n  \"path\": \"a\",\n  \"offset\": \"oops\"\n}"
+        assert invoke("write", r#"{"path":"dir/f"}"#, ".").text.contains("  - content: missing")
+        assert invoke("write", r#"{"path":"dir/f","content":{}}"#, ".").text.contains("expected string, got object")
+        assert invoke("write", r#"{"path":"dir/f","content":"truncated""#, ".").is_error
+        assert invoke("write", r#"{"path":"dir/f\u0000","content":"bad"}"#, ".").is_error
+        assert !std.sys.Fs.exists("dir")?
+        assert invoke("write", "[]", ".").text.contains("root: expected object, got array")
+        assert invoke("edit", r#"{"path":"a","edits":[{"oldText":"x"}]}"#, ".").text.contains("edits.0.newText: missing")
+        assert invoke("edit", r#"{"path":"a","edits":"not json"}"#, ".").is_error
+        assert invoke("edit", r#"{"path":"a","edits":[]}"#, ".").text == "Edit tool input is invalid. edits must contain at least one replacement."
+        assert invoke("oops", "{}", ".").text == "Tool \"oops\" not found"
+    }
+}
+
+test "files: cancellation before entry does not look up, create or modify a target" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<piwire.Call> = [
+            piwire.Call { id: "a", name: "read", args: r#"{"path":"missing"}"# },
+            piwire.Call { id: "b", name: "write", args: r#"{"path":"x/y","content":"abc"}"# },
+            piwire.Call { id: "c", name: "edit", args: r#"{"path":"missing","oldText":"a","newText":"b"}"# },
+        ]
+        for call in cases {
+            let r = run(call, ".", { => true }, { _ => () })
+            assert r.is_error && r.text == "Operation aborted"
+        }
+        assert !std.sys.Fs.exists("x")?
+    }
+}
+
+test "files: host creates parents, overwrites to empty, resolves cwd, absolute and file URL" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pifiles-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cwd = t.path()
+        let written = invoke("write", r#"{"path":"nested/dir/note.txt","content":"The brass key hangs beside the blue door.\n"}"#, cwd)
+        assert !written.is_error && written.details.is_empty()
+        assert written.text == "Successfully wrote to nested/dir/note.txt"
+        let path = t.join("nested/dir/note.txt")?
+        let read = read_at_path(path, cwd)
+        assert !read.is_error && read.details.is_empty() && read.content.is_empty()
+        assert read.text == "The brass key hangs beside the blue door.\n"
+        assert read_at_path("file://$path", cwd).text == read.text
+        assert !invoke("write", r#"{"path":"nested/dir/note.txt","content":""}"#, cwd).is_error
+        assert std.sys.Fs.read_text(path)? == ""
+        let empty = read_at_path("nested/dir/note.txt", cwd)
+        assert !empty.is_error && empty.text.is_empty() && empty.details.is_empty()
+        assert read_at_path("nested", cwd).text.contains("EISDIR")
+        assert read_at_path("missing", cwd).text.contains("ENOENT")
+        assert replace_at_path("missing", "x", "y", cwd).text == "Could not edit file: missing. Error code: ENOENT."
+    }
+}
+
+test "files: only read and edit try other spellings, and only after ENOENT" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("Q A", "plain")?
+        std.sys.write_text("Q　A", "wide")?
+        assert read_at_path("Q　A", ".").text == "wide"
+        assert !replace_at_path("Q　A", "wide", "wide!", ".").is_error
+        assert std.sys.Fs.read_text("Q A")? == "plain"
+        assert read_at_path("Q\u{a0}A", ".").text == "plain"
+        std.sys.write_text("10\u{202f}AM.txt", "photo")?
+        let edit = replace_at_path("10 AM.txt", "photo", "pic", ".")
+        assert edit.text == "Successfully replaced 1 block(s) in 10\u{202f}AM.txt."
+        assert piwire.field(edit.details, "patch").starts_with("--- 10\u{202f}AM.txt\n+++ 10\u{202f}AM.txt\n")
+        let created = invoke("write", r#"{"path":"10 AM.txt","content":"new"}"#, ".")
+        assert created.text == "Successfully wrote to 10 AM.txt"
+        assert std.sys.Fs.read_text("10\u{202f}AM.txt")? == "pic"
+        assert std.sys.Fs.read_text("10 AM.txt")? == "new"
+        std.sys.write_text("Capture d’e\u{301}cran", "capture")?
+        assert read_at_path("Capture d'écran", ".").text == "capture"
+    }
+}
+
+test "files: a dangling link is not an absent spelling, and edits follow working symlinks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pifiles-links-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cwd = t.path()
+        let path = t.join("a b")?
+        std.sys.write_text(path, "plain")?
+        std.sys.Fs.symlink("missing", t.join("a　b")?)?
+        assert read_at_path("a　b", cwd).is_error
+        assert replace_at_path("a　b", "plain", "wrong", cwd).is_error
+        assert std.sys.Fs.read_text(path)? == "plain"
+        let link = t.join("link")?
+        std.sys.Fs.symlink("a b", link)?
+        assert !replace_at_path("link", "plain", "done", cwd).is_error
+        assert std.sys.Fs.read_text(path)? == "done"
+        assert std.sys.Fs.read_link(link)? == "a b"
+    }
+}
+
+test "files: expand only an explicit home and vary URL components without double decoding" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pifiles-url-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cwd = t.path()
+        let home = t.join("home")?
+        let write = piwire.Call { id: "home", name: "write", args: r#"{"path":"~/Q%20A B.md","content":"before"}"# }
+        let saved = run_with_home(write, cwd, home, { => false }, { _ => () })
+        assert !saved.is_error && saved.text == "Successfully wrote to ~/Q%20A B.md"
+        let url = "file://$home/Q%2520A%E3%80%80B.md"
+        assert read_at_path(url, cwd).text == "before"
+        let result = replace_at_path(url, "before", "after", cwd)
+        assert result.text == "Successfully replaced 1 block(s) in file://$home/Q%2520A%20B.md."
+        assert std.sys.Fs.read_text(t.join("home/Q%20A B.md")?)? == "after"
+        assert read_at_path("file://$home/a%2Fb", cwd).is_error
+        assert read_at_path("file://$home/100%", cwd).is_error
+    }
+}
+
+test "files: Pi primitive coercions do not conflate an omitted field with an empty value" {
+    provide { std.sys.MemFs } {
+        let result = invoke("write", r#"{"path":"f","content":false}"#, ".")
+        assert !result.is_error && std.sys.Fs.read_text("f")? == "false"
+        assert !invoke("edit", r#"{"path":"f","edits":[{"oldText":false,"newText":123}]}"#, ".").is_error
+        assert std.sys.Fs.read_text("f")? == "123"
+        assert invoke("write", r#"{"path":"f","content":[]}"#, ".").is_error
+        assert std.sys.Fs.read_text("f")? == "123"
+    }
+}

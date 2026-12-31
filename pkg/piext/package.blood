@@ -1,0 +1,7 @@
+Package {
+    name: "piext"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock, .Env]
+    deps: [Dep { name: "piwire", caps: [] }]
+}

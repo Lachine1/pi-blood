@@ -1,0 +1,179 @@
+// Pi's bidirectional JSONL protocol. Command completion is separate from agent_settled.
+namespace pi
+
+priv struct Reply { data: str = "", error: str = "" }
+priv fn fail_command(reason: str) -> Reply { Reply { error: reason.clone() } }
+priv fn ok(data: str) -> Reply { Reply { data: data.clone() } }
+
+priv fn response(id: str, command: str, reply: Reply) -> str {
+    let prefix = if id.is_empty() { "" } else { "\"id\":$id," }
+    let header = "{$prefix\"type\":\"response\",\"command\":${piwire.quote(command)}"
+    if !reply.error.is_empty() { return "$header,\"success\":false,\"error\":${piwire.quote(reply.error)}}" }
+    if reply.data.is_empty() { return "$header,\"success\":true}" }
+    "$header,\"success\":true,\"data\":${reply.data}}"
+}
+
+priv fn rpc(mut app: App, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    let doc = std.json.Value.parse(line) ?? .Null
+    let command = piwire.field(line, "type")
+    let id = piwire.raw(line, "id")
+    if !doc.is_object() || command.is_empty() || (!id.is_empty() && !id.starts_with("\"")) {
+        let s = response("", "parse", fail_command("Expected a JSON object with a command type and optional string id"))
+        output(mut app, "$s\n")
+        return
+    }
+    if command == "bash" {
+        let job = UserBash { active: true, id: id.clone(), command: piwire.field(line, "command"),
+            excluded: piwire.flag(line, "excludeFromContext"), has_exclusion: !piwire.raw(line, "excludeFromContext").is_empty() }
+        let why = schedule_shell(mut app, job)
+        if !why.is_empty() {
+            let denied = response(id, command, fail_command(why))
+            output(mut app, "$denied\n")
+        }
+        return
+    }
+    if command == "prompt" && extension_command(mut app, piwire.field(line, "message")) {
+        let handled = response(id, command, ok(r#"{"disposition":"handled"}"#))
+        output(mut app, "$handled\n")
+        return
+    }
+    if command == "compact" && app.agent.phase == .Idle && !app.compact.active && !app.shell.active {
+        let plan = checkpoint_plan(app.session, piwire.field(line, "customInstructions"), 20000)
+        if plan.active {
+            plan.id = id
+            app.compact = plan
+            return
+        }
+        let denied = response(id, command, fail_command("Nothing to compact (session too small)"))
+        output(mut app, "$denied\n")
+        return
+    }
+    let reply = handle(mut app, command, line)
+    let out = response(id, command, reply)
+    output(mut app, "$out\n")
+}
+
+priv fn model_info(o: piwire.Options) -> str {
+    for model in o.models {
+        if piwire.field(model, "provider") == o.provider && piwire.field(model, "id") == o.model { return model.clone() }
+    }
+    "{\"provider\":${piwire.quote(o.provider)},\"id\":${piwire.quote(o.model)},\"api\":${piwire.quote(o.api)}}"
+}
+
+priv fn queue_mode(all_items: bool) -> str { if all_items { "all" } else { "one-at-a-time" } }
+
+priv fn session_fields(s: pistore.Session) -> str {
+    let fields = "\"sessionId\":${piwire.quote(s.id)}"
+    if !s.path.is_empty() { fields.push(",\"sessionFile\":${piwire.quote(s.path)}") }
+    let name = pistore.session_name(s)
+    if !name.is_empty() { fields.push(",\"sessionName\":${piwire.quote(name)}") }
+    fields
+}
+
+priv fn state(app: App) -> str {
+    let text = "{${session_fields(app.session)},\"model\":${model_info(app.opts)}"
+    text.push(",\"thinkingLevel\":${piwire.quote(app.opts.thinking)},\"isStreaming\":${app.agent.phase != .Idle},\"isCompacting\":${app.compact.active}")
+    text.push(",\"steeringMode\":\"${queue_mode(app.agent.all_steering)}\",\"followUpMode\":\"${queue_mode(app.agent.all_follow)}\"")
+    text.push(",\"autoCompactionEnabled\":${app.auto_compact},\"messageCount\":${app.agent.messages.len()}")
+    text.push(",\"pendingMessageCount\":${app.agent.steering.len() + app.agent.follow.len()}}")
+    text
+}
+
+priv fn queue_json(values: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for v in values { parts.push(piwire.quote(v)) }
+    piwire.array(parts)
+}
+
+priv fn prompt_rpc(mut app: App, name: str, line: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text = piwire.field(line, "message")
+    if text.trim().is_empty() { return fail_command("Expected a non-empty message") }
+    let images = piwire.raw(line, "images")
+    if !images.is_empty() && images != "[]" { return fail_command("RPC image input is not supported in this build") }
+    if name == "prompt" && app.agent.phase == .Idle {
+        begin(mut app, text)
+        if !app.error.is_empty() { return fail_command(app.error) }
+        return ok(r#"{"disposition":"started"}"#)
+    }
+    let behavior = piwire.field(line, "streamingBehavior")
+    if name == "prompt" && !(behavior is "steer" | "followUp") {
+        return fail_command("Agent is already processing. Specify streamingBehavior: steer or followUp")
+    }
+    let follow = name == "follow_up" || (name == "prompt" && behavior == "followUp")
+    let expanded = picli.expand(app.opts, text)
+    piagent.enqueue(mut app.agent, expanded, follow)
+    ok(r#"{"disposition":"queued"}"#)
+}
+
+priv fn handle(mut app: App, command: str, line: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if command == "abort_bash" {
+        if app.shell.active { app.interrupt = true }
+        return Reply {}
+    }
+    if app.shell.active && !command.starts_with("get_") { return fail_command("Bash in progress") }
+    if app.compact.active && !command.starts_with("get_") && command != "abort" { return fail_command("Compaction in progress") }
+    match command {
+        "prompt" | "steer" | "follow_up" => prompt_rpc(mut app, command, line)
+        "get_state" => ok(state(app))
+        "get_messages" => ok("{\"messages\":${piwire.array(app.agent.messages)}}")
+        "get_last_assistant_text" => {
+            let value = "null"
+            for msg in app.agent.messages {
+                if piwire.role(msg) == .Assistant { value = piwire.quote(piwire.text(msg)) }
+            }
+            ok("{\"text\":$value}")
+        }
+        "get_session_stats" => ok(stats(app))
+        "export_html" => export_session(app, piwire.field(line, "outputPath"))
+        "get_available_models" => ok("{\"models\":${piwire.array(app.opts.models)}}")
+        "get_available_thinking_levels" => ok(r#"{"levels":["off","minimal","low","medium","high","xhigh","max"]}"#)
+        "get_entries" | "get_tree" | "get_fork_messages" => history_info(app.session, command, line)
+        "get_commands" => {
+            let commands: Vec<str> = []
+            for name in app.host.commands { commands.push("{\"name\":${piwire.quote(name)},\"source\":\"extension\"}") }
+            for item in app.opts.templates { commands.push(command_info(item, "prompt")) }
+            for item in app.opts.skills { commands.push(command_info(item, "skill")) }
+            ok("{\"commands\":${piwire.array(commands)}}")
+        }
+        "abort" | "abort_retry" => {
+            if app.agent.phase != .Idle || app.compact.active { app.interrupt = true }
+            Reply {}
+        }
+        "clear_queue" => {
+            let contents = "{\"steering\":${queue_json(app.agent.steering)},\"followUp\":${queue_json(app.agent.follow)}}"
+            piagent.clear_pending(mut app.agent)
+            ok(contents)
+        }
+        "set_follow_up_mode" | "set_steering_mode" => {
+            let mode = piwire.field(line, "mode")
+            if !(mode is "all" | "one-at-a-time") { return fail_command("Invalid queue mode") }
+            if command == "set_steering_mode" { app.agent.all_steering = mode == "all" }
+            else { app.agent.all_follow = mode == "all" }
+            Reply {}
+        }
+        "set_auto_compaction" => {
+            app.auto_compact = piwire.flag(line, "enabled")
+            Reply {}
+        }
+        "set_auto_retry" => {
+            app.opts.retries = if piwire.flag(line, "enabled") { 2 } else { 0 }
+            Reply {}
+        }
+        _ if app.agent.phase != .Idle => fail_command("Cannot change session or model while the agent is busy")
+        "set_session_name" => rename_session(mut app, piwire.field(line, "name"))
+        "set_thinking_level" | "cycle_thinking_level" => change_level(mut app, command, piwire.field(line, "level"))
+        "set_model" | "cycle_model" => change_model(mut app, command, piwire.field(line, "provider"), piwire.field(line, "modelId"))
+        "new_session" => switch(mut app, "new", "")
+        "switch_session" => switch(mut app, "open", piwire.field(line, "sessionPath"))
+        "fork" | "clone" => switch(mut app, command, piwire.field(line, "entryId"))
+        _ => fail_command("Unknown or unsupported command: $command")
+    }
+}
+
+priv fn command_info(item: str, source: str) -> str {
+    let name = piwire.field(item, "name")
+    let shown = if source == "skill" { "skill:$name" } else { name }
+    let description = piwire.quote(piwire.field(item, "description"))
+    let path = piwire.quote(piwire.field(item, "path"))
+    "{\"name\":${piwire.quote(shown)},\"description\":$description,\"source\":\"$source\",\"sourceInfo\":{\"path\":$path}}"
+}

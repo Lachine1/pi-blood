@@ -1,0 +1,299 @@
+// Chat Completions streaming state. Block order is first appearance, independent
+// of provider tool indexes. Only per-delta event payloads cross the callback.
+namespace piai
+
+@derive(Copy, Eq)
+priv enum Kind { Text, Thinking, Tool }
+
+priv struct Block {
+    kind: Kind
+    value: str = ""
+    index: Option<u64> = .None
+    id: str = ""
+    name: str = ""
+    started: bool = false
+}
+
+priv struct Chat {
+    provider: str = "openai"
+    blocks: Vec<Block> = []
+    field: str = ""
+    opaque: str = ""
+    details: Vec<Detail> = []
+    usage: str = piwire.EMPTY_USAGE
+    stop: str = ""
+    malformed_stop: bool = false
+    error: str = ""
+    done: bool = false
+    received: u64 = 0
+}
+
+priv fn piece(mut chat: Chat, kind: Kind, text: str, emit: str -> ()) {
+    let tag = if kind == .Thinking { "thinking" } else { "text" }
+    let i: u64 = 0
+    while i < chat.blocks.len() && chat.blocks[i].kind != kind { i += 1 }
+    if i == chat.blocks.len() {
+        chat.blocks.push(Block { kind })
+        emit("{\"type\":\"${tag}_start\",\"contentIndex\":$i}")
+    }
+    if !text.is_empty() {
+        chat.blocks[i].value.push(text)
+        emit("{\"type\":\"${tag}_delta\",\"contentIndex\":$i,\"delta\":${piwire.quote(text)}}")
+    }
+}
+
+// Prefer a stable index, even when a proxy changes the id on every fragment.
+// A provider may instead key parallel calls by id, without an index.
+priv fn tool_slot(blocks: Vec<Block>, index: Option<u64>, id: str) -> u64 {
+    let by_id = blocks.len()
+    for i in 0..blocks.len() {
+        if blocks[i].kind != .Tool { continue }
+        if index.is_some() && blocks[i].index == index { return i }
+        if !id.is_empty() && blocks[i].id == id { by_id = i }
+    }
+    by_id
+}
+
+priv fn tool_fragment(mut b: Block, i: u64, index: Option<u64>, id: str, part: std.json.Value, emit: str -> ()) -> bool {
+    let f = part.get("function") ?? .Null
+    if !f.is_object() && !f.is_null() { return false }
+    if f.get_view("arguments") is .Some(v) && !v.is_str() && !v.is_null() { return false }
+    if index.is_some() && b.index.is_some() && b.index != index { return false }
+    if b.index.is_none() { b.index = index }
+    if b.id.is_empty() { b.id = id.clone() }
+    // Some compatible servers split a name across name-only fragments. Keep
+    // it private until arguments start, so toolcall_start has the final name.
+    let name = string_field(f, "name")
+    if !name.is_empty() && name != b.name {
+        if b.started { return false }
+        if name.starts_with(b.name) { b.name = name } else { b.name.push(name) }
+    }
+    let delta = string_field(f, "arguments")
+    if b.id.is_empty() || b.name.is_empty() || (!b.started && b.value.is_empty() && f.get_view("arguments").is_none()) {
+        b.value.push(delta)
+        return true
+    }
+    if !b.started {
+        b.started = true
+        emit("{\"type\":\"toolcall_start\",\"contentIndex\":$i,\"id\":${piwire.quote(b.id)},\"toolName\":${piwire.quote(b.name)}}")
+        if !b.value.is_empty() {
+            emit("{\"type\":\"toolcall_delta\",\"contentIndex\":$i,\"delta\":${piwire.quote(b.value)}}")
+        }
+    }
+    b.value.push(delta)
+    emit("{\"type\":\"toolcall_delta\",\"contentIndex\":$i,\"delta\":${piwire.quote(delta)}}")
+    true
+}
+
+priv fn tools_delta(mut chat: Chat, tools: std.json.Value, emit: str -> ()) -> bool {
+    if tools.is_null() { return true }
+    if !tools.is_array() { return false }
+    for n in 0..tools.len() {
+        let .Some(part) = tools.at_view(n) else { return false }
+        let id = string_field(part, "id")
+        let index = unsigned(part, "index")
+        if index.is_none() && id.is_empty() { return false }
+        let kind = string_field(part, "type")
+        if !kind.is_empty() && kind != "function" { return false }
+        let i = tool_slot(chat.blocks, index, id)
+        if i == chat.blocks.len() {
+            if i >= 256 { return false }
+            chat.blocks.push(Block { kind: .Tool })
+        }
+        if !tool_fragment(mut chat.blocks[i], i, index, id, part, emit) { return false }
+    }
+    true
+}
+
+priv fn read_delta(mut chat: Chat, delta: std.json.Value, emit: str -> ()) {
+    // Some endpoints send the same reasoning twice, or combine it with text.
+    // The first nonempty reasoning field wins, and precedes visible content.
+    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let thought = string_field(delta, key)
+        if !thought.is_empty() {
+            if chat.field.is_empty() { chat.field = reasoning_field(key, chat.provider) }
+            piece(mut chat, .Thinking, thought, emit)
+            break
+        }
+    }
+    let opaque = string_field(delta, "reasoning_opaque")
+    if !opaque.is_empty() {
+        piece(mut chat, .Thinking, "", emit)
+        chat.opaque = opaque
+    }
+    if delta.get_view("reasoning_details") is .Some(details) {
+        for i in 0..array_count(details) {
+            let .Some(part) = details.at_view(i) else { continue }
+            if append_detail(mut chat.details, part) { piece(mut chat, .Thinking, "", emit) }
+        }
+    }
+    let text = string_field(delta, "content")
+    if !text.is_empty() { piece(mut chat, .Text, text, emit) }
+    if delta.get_view("tool_calls") is .Some(tools) {
+        if !tools_delta(mut chat, tools, emit) { chat.error = "Invalid tool call delta" }
+    }
+}
+
+priv fn finish_reason(mut chat: Chat, reason: str) {
+    let stop = match reason {
+        "stop" | "end" => "stop"
+        "length" => "length"
+        "tool_calls" | "function_call" => "toolUse"
+        "content_filter" | "network_error" | "error" => {
+            chat.error = "Provider finish_reason: $reason"
+            "error"
+        }
+        _ => {
+            chat.error = "Unknown provider finish_reason"
+            "error"
+        }
+    }
+    if !chat.stop.is_empty() && chat.stop != stop { chat.error = "Conflicting provider finish_reason" }
+    chat.stop = stop
+}
+
+priv fn read_chunk(mut chat: Chat, event: str, data: str, emit: str -> ()) -> bool {
+    if event == "error" {
+        chat.error = "Provider returned an error event"
+        return false
+    }
+    if data.is_empty() { return true }
+    if data.trim() == "[DONE]" {
+        chat.done = true
+        return false
+    }
+    let chunk = std.json.Value.parse(data) catch { std.json.Bad { .. } => {
+        chat.error = "Invalid JSON in provider stream"
+        return false
+    } }
+    if chunk.is_null() { return true }
+    if !chunk.is_object() || (chunk.get_view("error") is .Some(e) && !e.is_null()) {
+        // Provider bodies can echo credentials, so never copy them into errors.
+        chat.error = "Provider returned a stream error"
+        return false
+    }
+    let usage = chunk.get("usage") ?? .Null
+    if usage.is_object() { chat.usage = chunk_usage(usage, chat.provider) }
+    let .Some(choices) = chunk.get_view("choices") else { return true }
+    let .Some(choice) = choices.at_view(0) else { return true }
+    if !usage.is_object() {
+        if choice.get_view("usage") is .Some(u) && u.is_object() { chat.usage = chunk_usage(u, chat.provider) }
+    }
+    let reason = string_field(choice, "finish_reason")
+    if choice.get_view("delta") is .Some(delta) && delta.is_object() {
+        if !chat.stop.is_empty() && delta.len() > 0 {
+            chat.error = "Unexpected delta after finish_reason"
+            return false
+        }
+        read_delta(mut chat, delta, emit)
+    }
+    if !reason.is_empty() { finish_reason(mut chat, reason) }
+    if chat.provider == "openrouter" {
+        let native = string_field(choice, "native_finish_reason")
+        if !native.is_empty() { chat.malformed_stop = std.text.eq_ignore_ascii_case(native, "MALFORMED_RESPONSE") }
+    }
+    chat.error.is_empty()
+}
+
+priv fn feed_chat(mut chat: Chat, mut decoder: Sse, bytes: [u8], eof: bool, emit: str -> ()) -> bool {
+    if chat.done || !chat.error.is_empty() { return false }
+    chat.received = chat.received.saturating_add(bytes.len())
+    if chat.received > 67_108_864 {
+        chat.error = "Provider stream exceeded the size limit"
+        return false
+    }
+    let more = decode_sse(mut decoder, bytes, eof) { event, data => read_chunk(mut chat, event, data, emit) }
+    if !decoder.error.is_empty() { chat.error = decoder.error.clone() }
+    more
+}
+
+priv fn signature(chat: Chat) -> str {
+    if !chat.details.is_empty() { return encode_details(chat.details) }
+    if chat.opaque.is_empty() { return chat.field.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !chat.field.is_empty() { w.field_str("field", chat.field) }
+    w.field_str("reasoning_opaque", chat.opaque)
+    w.end_object()
+    w.finish()
+}
+
+// A partial prefix, a repaired document or a non-object must never be converted
+// into a runnable call. Check every parallel call before emitting any toolcall_end.
+priv fn checked_call(b: Block) -> Option<piwire.Call> {
+    if !b.started || b.id.trim().is_empty() || b.name.trim().is_empty() { return .None }
+    let parsed = std.json.Doc.parse_with(b.value, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) catch { std.json.Bad { .. } => return .None }
+    let root = parsed.root()
+    if !root.is_object() { return .None }
+    let keys: Vec<str> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) { keys.push(field.key_str()) }
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i] == keys[i - 1] { return .None }
+    }
+    .Some(piwire.Call { id: b.id.clone(), name: b.name.clone(), args: root.encode() })
+}
+
+priv fn finish_chat(chat: Chat, aborted: bool, io_error: str, emit: str -> ()) -> piwire.Answer {
+    let out = piwire.Answer { stop: chat.stop.clone(), usage: chat.usage.clone() }
+    if aborted {
+        out.stop = "aborted"
+        out.error = "Operation aborted"
+    } else if !chat.error.is_empty() {
+        out.error = chat.error.clone()
+    } else if !io_error.is_empty() {
+        out.error = io_error.clone()
+    } else if chat.stop.is_empty() {
+        out.error = "Stream ended without finish_reason"
+    } else if chat.stop == "stop" && chat.malformed_stop && !chat.blocks.any({ b =>
+        b.kind == .Tool || (b.kind == .Text && !b.value.trim().is_empty())
+    }) {
+        out.error = "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)"
+    } else if chat.stop != "length" {
+        for b in chat.blocks {
+            if b.kind != .Tool { continue }
+            let .Some(call) = checked_call(b) else {
+                out.error = "Invalid or incomplete tool call arguments"
+                break
+            }
+            out.calls.push(call)
+        }
+        if chat.stop == "toolUse" && out.calls.is_empty() && out.error.is_empty() {
+            out.error = "Provider finished tool calls without a function"
+        }
+    }
+    if !out.error.is_empty() {
+        if !aborted { out.stop = "error" }
+        out.calls.clear()
+    }
+    let content: Vec<str> = []
+    let call_index: u64 = 0
+    for i in 0..chat.blocks.len() {
+        let b = chat.blocks[i]
+        match b.kind {
+            .Tool => {
+                if call_index >= out.calls.len() { continue }
+                let encoded = piwire.call_json(out.calls[call_index])
+                emit("{\"type\":\"toolcall_end\",\"contentIndex\":$i,\"toolCall\":$encoded}")
+                content.push(encoded)
+                call_index += 1
+            }
+            .Text | .Thinking => {
+                let tag = if b.kind == .Text { "text" } else { "thinking" }
+                if b.kind == .Text {
+                    out.text = b.value.clone()
+                    content.push(piwire.text_block(b.value))
+                } else {
+                    out.thinking = b.value.clone()
+                    content.push("{\"type\":\"thinking\",\"thinking\":${piwire.quote(b.value)},\"thinkingSignature\":${piwire.quote(signature(chat))}}")
+                }
+                if out.error.is_empty() {
+                    emit("{\"type\":\"${tag}_end\",\"contentIndex\":$i,\"content\":${piwire.quote(b.value)}}")
+                }
+            }
+        }
+    }
+    out.content = piwire.array(content)
+    out
+}

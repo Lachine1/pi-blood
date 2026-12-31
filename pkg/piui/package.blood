@@ -1,0 +1,7 @@
+Package {
+    name: "piui"
+    version: "0.1.1"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "piwire", caps: [] }]
+}

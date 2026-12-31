@@ -1,0 +1,86 @@
+// Streaming SSE framing (Pi utils/sse.ts). Buffer bytes only up to a line boundary,
+// not the entire response. A code point, line, or CRLF can span any number of reads.
+namespace piai
+
+priv const MAX_EVENT_BYTES: u64 = 16_777_216
+
+pub struct Sse {
+    pub error: str = ""
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv first: bool = true
+    priv skip_lf: bool = false
+    priv event: str = ""
+    priv data: str = ""
+    priv has_data: bool = false
+}
+
+pub fn Sse.new() -> Sse { Sse {} }
+
+priv fn flush_event(mut s: Sse, dispatch: (str, str) -> bool) -> bool {
+    if !s.has_data && s.event.is_empty() { return true }
+    let ok = dispatch(s.event, s.data)
+    s.event = ""
+    s.data = ""
+    s.has_data = false
+    ok
+}
+
+priv fn end_line(mut s: Sse, dispatch: (str, str) -> bool) -> bool {
+    let line = s.line.to_str() catch { std.Malformed { .. } => {
+        s.error = "Invalid UTF-8 in event stream"
+        return false
+    } }
+    s.line.clear()
+    if s.first && line.starts_with("\u{feff}") { line = line[3..].clone() }
+    s.first = false
+    if line.is_empty() { return flush_event(mut s, dispatch) }
+    if line.starts_with(":") { return true }
+    let i = line.find(":") ?? line.len()
+    let start = if i < line.len() { i + 1 } else { i }
+    if start < line.len() && line.byte(start) == ' ' { start += 1 }
+    match line[..i] {
+        "event" => s.event = line[start..].clone()
+        "data" => {
+            if s.has_data { s.data.push("\n") }
+            s.data.push(line[start..])
+            s.has_data = true
+        }
+        _ => ()
+    }
+    true
+}
+
+priv fn append_line(mut s: Sse, bytes: [u8]) -> bool {
+    if s.data.len() + s.line.len() + bytes.len() > MAX_EVENT_BYTES {
+        s.error = "Server-sent event exceeded the size limit"
+        return false
+    }
+    s.line.push_bytes(bytes)
+    true
+}
+
+/// Calls dispatch(event, data) synchronously, including the last frame at EOF.
+/// Returns false on consumer stop or decoding failure; only the latter sets s.error.
+pub fn decode_sse(mut s: Sse, bytes: [u8], eof: bool, dispatch: (str, str) -> bool) -> bool {
+    if !s.error.is_empty() { return false }
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if s.skip_lf {
+            s.skip_lf = false
+            if b == '\n' {
+                start = i + 1
+                continue
+            }
+        }
+        if b != '\r' && b != '\n' { continue }
+        if !append_line(mut s, bytes[start..i]) || !end_line(mut s, dispatch) { return false }
+        start = i + 1
+        s.skip_lf = b == '\r'
+    }
+    if !append_line(mut s, bytes[start..]) { return false }
+    if !eof { return true }
+    if !s.line.is_empty() && !end_line(mut s, dispatch) { return false }
+    s.skip_lf = false
+    flush_event(mut s, dispatch)
+}

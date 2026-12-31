@@ -1,0 +1,18 @@
+namespace piagent
+
+test "mid-run toolset change reaches the very next model request before steering" {
+    let a = new(piwire.Options {}, [r#"{"name":"read"}"#], [])
+    start(mut a, "hi", 1)
+    let c = piwire.Call { name: "read", id: "read-1", args: "{}" }
+    accept(mut a, piwire.Answer { calls: [c], stop: "toolUse" }, 2)
+    assert can_run(a, 0)
+    tool_done(mut a, 0, piwire.ToolResult { text: "read" }, 5, 3)
+    enqueue(mut a, "drop read", false)
+    a.tools = [r#"{"name":"ls"}"#]
+    finish_tools(mut a, 4)
+    assert a.phase == .Model && a.messages.len() == 6
+    assert piwire.role(a.messages[3]) == .ToolResult
+    assert piwire.raw(a.messages[4], "toolsAdded") == r#"[{"name":"ls"}]"#
+    assert piwire.raw(a.messages[4], "toolsRemoved") == r#"[{"name":"read"}]"#
+    assert piwire.text(a.messages[5]) == "drop read"
+}

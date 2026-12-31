@@ -1,0 +1,83 @@
+namespace pistore
+
+// A label entry is both a global bookmark operation and a node in the tree. Rebuild
+// bookmarks from their latest changes, but only for targets that made it into the fork.
+priv fn copy_labels(s: Session, mut copy: Session) needs { std.sys.Random } fails { Invalid } {
+    let active: Map<str, u64> = []
+    for i in 0..s.entries.len() {
+        let line = s.entries[i]
+        if entry_type(line) != "label" { continue }
+        let target = piwire.field(line, "targetId")
+        if !contains_id(copy, target) { continue }
+        if piwire.field(line, "label") == "" {
+            let _ = active.shift_remove(target)
+        } else {
+            active.insert(target, i)
+        }
+    }
+    for i in active.values_view() {
+        let doc = record(s.entries[i])?
+        let id = new_entry_id(copy)?
+        put(mut doc, "id", .Str(id.clone()))
+        put(mut doc, "parentId", parent_value(copy.leaf))
+        remember(mut copy, doc.encode(), id)
+    }
+}
+
+priv fn copy_path(s: Session, leaf: str, mut copy: Session) needs { std.sys.Random } fails { Invalid } {
+    let path = path_indices(s, leaf)?
+    let pending: Vec<str> = []
+    let redirects: Map<str, str> = []
+    for pos in path {
+        let line = s.entries[pos]
+        let id = entry_id(line)
+        let kind = entry_type(line)
+        if kind == "label" { pending.push(id); continue }
+        let rewire = !pending.is_empty()
+        for skipped in pending { redirects.insert(skipped.clone(), id.clone()) }
+        pending.clear()
+        let kept = if kind == "compaction" { piwire.field(line, "firstKeptEntryId") } else { "" }
+        if rewire || redirects.contains(kept) {
+            let doc = record(line)?
+            if rewire { put(mut doc, "parentId", parent_value(copy.leaf)) }
+            if redirects.get_cloned(kept) is .Some(to) { put(mut doc, "firstKeptEntryId", .Str(to)) }
+            remember(mut copy, doc.encode(), id)
+        } else {
+            remember(mut copy, line.clone(), id)
+        }
+    }
+    copy_labels(s, mut copy)?
+}
+
+priv fn fork_header(s: Session, copy: Session) -> str fails { Invalid } {
+    let head = if s.header == "" { record(copy.header)? } else { record(s.header)? }
+    if field(head, "type") != "session" { fail Invalid { reason: "Invalid source session header" } }
+    put(mut head, "version", std.json.Value.from_u64(3))
+    put(mut head, "id", .Str(copy.id.clone()))
+    put(mut head, "timestamp", .Str(piwire.field(copy.header, "timestamp")))
+    put(mut head, "cwd", .Str(copy.cwd.clone()))
+    if s.path != "" {
+        put(mut head, "parentSession", .Str(s.path.clone()))
+    } else if has(head, "parentSession") {
+        head = without(head, "parentSession")
+    }
+    head.encode()
+}
+
+/// Copy the raw selected ancestry, not its flattened projection. The original stays untouched.
+pub fn fork_from(s: Session, leaf: str, cwd: str, dir: str, id: str) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if s.error != "" { return Session { error: s.error.clone() } }
+    let copy = create(cwd, dir, id)
+    if copy.error != "" { return copy }
+    copy.header = fork_header(s, copy) catch { Invalid { reason } => return Session { error: reason } }
+    copy_path(s, leaf, mut copy) catch { Invalid { reason } => return Session { error: reason } }
+    if copy.path != "" {
+        let saved = snapshot(copy, "") catch {
+            Invalid { reason } => return Session { error: reason }
+            std.sys.IoError { kind, .. } => return Session { error: "Cannot fork to ${copy.path}: ${kind.message()}" }
+        }
+        copy.state.saved = .Some(saved)
+    }
+    copy
+}

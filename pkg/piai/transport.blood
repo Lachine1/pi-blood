@@ -1,0 +1,155 @@
+// Reusable streaming HTTP POST transport. No shell, temporary file, auth
+// discovery, follow-up destination, or C -> Blood callback is involved.
+namespace piai
+
+@repr(transparent)
+@derive(Copy)
+priv struct Transfer { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Meta {
+    status: u64 = 0
+    retry_ms: i64 = -1
+    should_retry: i64 = 0
+}
+
+pub shareable extern service Curl {
+    priv fn open(url: [u8], headers: [u8], body: [u8], timeout_ms: u64) -> Option<Transfer> = "piai_curl_open"
+    priv fn step(t: Transfer, mut out: [u8], mut meta: Meta) -> i32 = "piai_curl_step"
+    priv fn close(t: Transfer) = "piai_curl_close"
+}
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Post {
+    pub url: str
+    pub body: str
+    pub headers: Vec<Header> = []
+    pub timeout_ms: u64 = 120000
+    pub retries: u64 = 0
+    pub allow_loopback_http: bool = false
+}
+
+pub struct Response {
+    pub status: u64 = 0
+    pub error: str = ""
+    pub aborted: bool = false
+}
+
+// Send the canonical URL that was checked. Only literal loopback authorities
+// qualify for HTTP; reject shorthand, encoded authorities, userinfo, controls,
+// fragments and query-carried credentials. Don't resolve localhost via DNS.
+priv fn checked_url(url: str, allow_loopback_http: bool) -> str {
+    if url.len() > 8192 || (!url.starts_with("https://") && !url.starts_with("http://")) { return "" }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 127 || b == '\\' || b == '@' || b == '#' || b == '?' { return "" }
+    }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    if parsed.host.is_empty() || !parsed.userinfo.is_empty() || parsed.port == .Some(0) { return "" }
+    if parsed.scheme == "https" && !url.starts_with("https:///") { return parsed.text }
+    if !allow_loopback_http || parsed.scheme != "http" { return "" }
+    if parsed.text != url && parsed.text != "$url/" { return "" }
+    match parsed.host {
+        "127.0.0.1" | "[::1]" => parsed.text
+        "localhost" => "http://127.0.0.1${parsed.text[16..]}"
+        _ => ""
+    }
+}
+
+priv fn safe_header(h: Header) -> bool {
+    if h.name.is_empty() || h.name.len() > 128 || h.value.len() > 16384 { return false }
+    for i in 0..h.name.len() {
+        let b = h.name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+    }
+    for i in 0..h.value.len() {
+        let b = h.value.byte(i)
+        if b < ' ' || b >= 127 { return false }
+    }
+    match std.text.ascii_lower_str(h.name) {
+        "host" | "transfer-encoding" | "content-length" | "proxy-authorization" | "connection" => false
+        _ => true
+    }
+}
+
+priv fn cancelled_response() -> Response { Response { aborted: true, error: "Operation aborted" } }
+
+priv fn attempt(req: Post, url: str, headers: [u8], mut meta: Meta, cancelled: () -> bool, consume: [u8] -> bool) -> Response needs { Curl } {
+    let timeout = if req.timeout_ms == 0 { 120000 } else { req.timeout_ms }
+    let .Some(t) = Curl.open(url, headers, req.body, timeout) else {
+        meta.should_retry = -1
+        return Response { error: "Could not initialize HTTPS transport" }
+    }
+    defer Curl.close(t)
+    let buf = std.bytes.Bytes.zeroed(65536)
+    loop {
+        if cancelled() { return cancelled_response() }
+        let n = Curl.step(t, mut buf.slice_mut(0, 65536), mut meta)
+        if cancelled() { return cancelled_response() }
+        if n == -1 { continue }
+        let status = meta.status
+        if status >= 300 { return Response { status, error: "Provider HTTP $status" } }
+        if n < 0 {
+            if n == -3 {
+                meta.should_retry = -1
+                return Response { status, error: "TLS handshake or certificate verification failed" }
+            }
+            if n == -4 { return Response { status, error: "Provider request timed out" } }
+            return Response { status, error: "Provider connection failed or was interrupted" }
+        }
+        if status < 200 || n.to_u64() > buf.len() { return Response { status, error: "Invalid HTTP response" } }
+        if n == 0 { return Response { status } }
+        // From the first 2xx byte onward it is unsafe to replay a request.
+        meta.should_retry = -1
+        if !consume(buf.view_range(0, n.to_u64())) { return Response { status } }
+    }
+}
+
+priv fn retryable(meta: Meta) -> bool {
+    let n = meta.status
+    if n >= 300 && n < 400 { return false }
+    if meta.should_retry != 0 { return meta.should_retry > 0 }
+    n == 0 || n == 408 || n == 409 || n == 429 || n >= 500
+}
+
+/// Synchronous, cancellable POST. Only 2xx response bytes reach consume. A false
+/// return stops reading normally. Non-2xx replies never expose the response body.
+/// Retries apply to pre-stream failures only; timeout_ms applies to each attempt.
+pub fn post(req: Post, cancelled: () -> bool, consume: [u8] -> bool) -> Response needs { Curl, std.sys.Clock } {
+    if cancelled() { return cancelled_response() }
+    let url = checked_url(req.url, req.allow_loopback_http)
+    if url.is_empty() { return Response { error: "Invalid provider URL: HTTPS required except for explicit loopback HTTP" } }
+    url.push("\0")
+    let headers = std.bytes.Bytes.new()
+    defer headers.zeroize()
+    for h in req.headers {
+        if !safe_header(h) { return Response { error: "Invalid provider request header" } }
+        headers.push_str(h.name)
+        headers.push_str(": ")
+        headers.push_str(h.value)
+        headers.push_byte(0)
+    }
+    let retries: u64 = 0
+    let backoff: i64 = 500
+    loop {
+        let meta = Meta {}
+        let result = attempt(req, url, headers, mut meta, cancelled, consume)
+        if result.aborted || result.error.is_empty() || retries >= req.retries || !retryable(meta) { return result }
+        if meta.retry_ms > 60000 { return Response { status: meta.status, error: "Provider retry delay exceeds 60 seconds" } }
+        let delay = if meta.retry_ms >= 0 { meta.retry_ms } else { backoff }
+        while delay > 0 {
+            if cancelled() { return cancelled_response() }
+            let slice = std.num.min(delay, 50)
+            std.sys.Clock.sleep(std.time.millis(slice))
+            delay -= slice
+        }
+        if cancelled() { return cancelled_response() }
+        retries += 1
+        backoff = std.num.min(backoff * 2, 8000)
+    }
+}

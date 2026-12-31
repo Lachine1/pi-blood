@@ -1,0 +1,45 @@
+namespace piai
+
+test "SSE: CR, LF, split CRLF, UTF-8, multi-line data and an unterminated tail at every split" {
+    let endings: Vec<str> = ["\n", "\r", "\r\n"]
+    for nl in endings {
+        let input = std.bytes.of_str(std.text.join(["\u{feff}: keepalive", "event: delta", "data: {\"a\":", "data:  \"é😀\"}", "", "data: tail"], nl))
+        for width in 1..=input.len() {
+            let d = Sse {}
+            let output: Vec<str> = []
+            let i: u64 = 0
+            while i < input.len() {
+                let end = std.num.min(i + width, input.len())
+                let ok = decode_sse(mut d, input[i..end], false) { event, data =>
+                    output.push("$event|$data")
+                    true
+                }
+                assert ok
+                i = end
+            }
+            let ok = decode_sse(mut d, "", true) { event, data =>
+                output.push("$event|$data")
+                true
+            }
+            assert ok && d.error.is_empty()
+            assert output == ["delta|{\"a\":\n \"é😀\"}", "|tail"]
+        }
+    }
+}
+
+test "SSE: comment-only frames, named events without data, empty data and consumer stop" {
+    let d = Sse {}
+    let output: Vec<str> = []
+    let ok = decode_sse(mut d, ": ping\n\nevent:\n\nevent:end\n\ndata\ndata:ok\n\ndata: [DONE]\n\ndata: ignored\n\n", true) { event, data =>
+        output.push("$event|$data")
+        data != "[DONE]"
+    }
+    assert !ok && d.error.is_empty()
+    assert output == ["end|", "|\nok", "|[DONE]"]
+}
+
+test "SSE: malformed UTF-8 fails closed and never reaches a JSON parser" {
+    let d = Sse {}
+    let ok = decode_sse(mut d, b"data: \xff\n\n", true, { _, _ => true })
+    assert !ok && !d.error.is_empty()
+}

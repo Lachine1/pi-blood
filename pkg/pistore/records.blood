@@ -1,0 +1,174 @@
+namespace pistore
+
+priv struct Invalid { reason: str }
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn nested_role(doc: std.json.Value, key: str) -> str {
+    if doc.get_view(key) is .Some(msg) { return field(msg, "role") }
+    ""
+}
+
+priv fn object() -> std.json.Value {
+    .Object { keys: std.buf.new(), values: std.buf.new() }
+}
+
+// Alter a single field without round-tripping through a lossy typed schema. The JSON DOM
+// preserves the exact spelling of numbers and the order of all unmodified members.
+priv fn put(mut doc: std.json.Value, key: str, move value: std.json.Value) {
+    let old = std.mem.replace(mut doc, .Null)
+    match move old {
+        .Object { keys, values } => {
+            let i = keys.len()
+            while i > 0 {
+                i -= 1
+                if keys.get(i) == key {
+                    values.set(i, value)
+                    doc = .Object { keys, values }
+                    return
+                }
+            }
+            keys.push(key.clone())
+            values.push(value)
+            doc = .Object { keys, values }
+        }
+        _ => {}
+    }
+}
+
+priv fn record(line: str) -> std.json.Value fails { Invalid } {
+    let doc = std.json.Value.parse(line) ?? .Null
+    if !doc.is_object() || field(doc, "type").is_empty() {
+        fail Invalid { reason: "Expected a JSON object with a non-empty type" }
+    }
+    // Cursor uses the first matching field while the JSON DOM uses the last. Never let
+    // ambiguous control fields describe one tree here and a different one in Pi.
+    if doc is .Object { keys, .. } {
+        let seen: u8 = 0
+        for i in 0..keys.len() {
+            let bit: u8 = match keys.get(i) {
+                "type" => 1
+                "id" => 2
+                "parentId" => 4
+                "timestamp" => 8
+                "version" => 16
+                _ => 0
+            }
+            if seen & bit != 0 { fail Invalid { reason: "Duplicate record field ${keys.get(i)}" } }
+            seen |= bit
+        }
+    }
+    doc
+}
+
+priv fn without(doc: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn entry_id(line: str) -> str { std.json.Cursor.new(line).str_or("id", "") ?? "" }
+
+priv fn entry_type(line: str) -> str { std.json.Cursor.new(line).str_or("type", "") ?? "" }
+
+priv fn contains_id(s: Session, id: str) -> bool {
+    if s.state.by_id.len() == s.entries.len() { return s.state.by_id.contains(id) }
+    for line in s.entries { if entry_id(line) == id { return true } }
+    false
+}
+
+priv fn parent_value(id: str) -> std.json.Value {
+    if id == "" { .Null } else { .Str(id.clone()) }
+}
+
+priv fn validate_payload(doc: std.json.Value) fails { Invalid } {
+    let kind = field(doc, "type")
+    if kind == "context_edit" {
+        let replacement = member(doc, "replacement")
+        let content = member(replacement, "content")
+        if !has(doc, "replacement") || (!replacement.is_null() && !(content.is_str() || content.is_array())) {
+            fail Invalid { reason: "Context edit replacement must be null or contain string/array content" }
+        }
+    }
+    let invalid = match kind {
+        "session" => true
+        "message" => nested_role(doc, "message") == ""
+        "model_change" => field(doc, "provider") == "" || field(doc, "modelId") == ""
+        "thinking_level_change" => field(doc, "thinkingLevel") == ""
+        "context_edit" => field(doc, "targetId") == ""
+        "label" => field(doc, "targetId") == "" || (has(doc, "label") && !member(doc, "label").is_str())
+        "session_info" => has(doc, "name") && !member(doc, "name").is_str()
+        "compaction" => !member(doc, "summary").is_str() || !has(doc, "firstKeptEntryId") ||
+            !member(doc, "tokensBefore").is_number() || (has(doc, "systemMessage") && nested_role(doc, "systemMessage") != "system")
+        "branch_summary" => !member(doc, "summary").is_str() || field(doc, "fromId") == ""
+        _ => false
+    }
+    if invalid { fail Invalid { reason: "Invalid $kind session entry" } }
+}
+
+priv fn parent_id(line: str) -> str fails { Invalid } {
+    let parent = std.json.Cursor.new(line).field("parentId") catch {
+        std.json.Bad { .. } => fail Invalid { reason: "Missing parentId" }
+    }
+    if (try parent.as_null()).is_ok() { return "" }
+    let id = parent.as_str() ?? ""
+    if id == "" { fail Invalid { reason: "Expected parentId to be null or a non-empty entry id" } }
+    id
+}
+
+// The upper bound strictly decreases on every step, even for a malformed cycle.
+priv fn find_before(s: Session, id: str, end: u64) -> Option<u64> {
+    if s.state.by_id.len() == s.entries.len() {
+        let .Some(pos) = s.state.by_id.get_cloned(id) else { return .None }
+        if pos < end && entry_id(s.entries[pos]) == id { return .Some(pos) }
+        return .None
+    }
+    // A caller may supply a raw, unindexed in-memory Session literal.
+    let i = end
+    while i > 0 {
+        i -= 1
+        if entry_id(s.entries[i]) == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ancestor(s: Session, leaf: str, target: str) -> u64 fails { Invalid } {
+    let wanted = leaf.clone()
+    let end = s.entries.len()
+    while wanted != "" {
+        let .Some(pos) = find_before(s, wanted, end) else { break }
+        if wanted == target { return pos }
+        end = pos
+        wanted = parent_id(s.entries[pos])?
+    }
+    fail Invalid { reason: "Entry $target not found on the active branch" }
+}
+
+// JSONL is append-only: every parent precedes its children. Never substitute another
+// branch when an explicitly requested leaf or one of its parents is missing.
+priv fn path_indices(s: Session, leaf: str) -> Vec<u64> fails { Invalid } {
+    if s.error != "" { fail Invalid { reason: s.error.clone() } }
+    let wanted = if leaf == "" { s.leaf.clone() } else { leaf.clone() }
+    let indices: Vec<u64> = []
+    let end = s.entries.len()
+    while wanted != "" {
+        let .Some(pos) = find_before(s, wanted, end) else { break }
+        indices.push(pos)
+        end = pos
+        wanted = parent_id(s.entries[pos])?
+    }
+    if wanted != "" { fail Invalid { reason: "Entry $wanted not found on a valid parent chain" } }
+    indices.reverse()
+    indices
+}

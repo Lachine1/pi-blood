@@ -1,0 +1,110 @@
+// Magic, not extensions, determines whether read returns an attachment. No remote
+// codecs: pass small supported images through; convert ordinary RGB BMPs with std.
+namespace pifiles
+
+priv const BASE64_LIMIT: u64 = 4718592
+priv const INPUT_LIMIT: u64 = 3538944
+
+priv fn bmp_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 26 || !bytes[..2].eq(b"BM") { return false }
+    let size = std.bytes.load_u32_le(bytes, 2).to_u64()
+    let data = std.bytes.load_u32_le(bytes, 10).to_u64()
+    let dib = std.bytes.load_u32_le(bytes, 14).to_u64()
+    if data < 14 + dib || (size != 0 && (size < 26 || data >= size)) { return false }
+    let planes: u64 = if dib == 12 { 22 } else if dib >= 40 && dib <= 124 && bytes.len() >= 30 { 26 } else { return false }
+    if std.bytes.load_u16_le(bytes, planes) != 1 { return false }
+    match std.bytes.load_u16_le(bytes, planes + 2) {
+        1 | 4 | 8 | 16 | 24 | 32 => true
+        _ => false
+    }
+}
+
+priv fn image_mime(bytes: [u8]) -> str {
+    if bytes.len() >= 3 && bytes[..3].eq(b"\xff\xd8\xff") && (bytes.len() == 3 || bytes[3] != 0xf7) { return "image/jpeg" }
+    if bytes.len() >= 6 && (bytes[..6].eq(b"GIF87a") || bytes[..6].eq(b"GIF89a")) { return "image/gif" }
+    if bytes.len() >= 12 && bytes[..4].eq(b"RIFF") && bytes[8..12].eq(b"WEBP") { return "image/webp" }
+    if bytes.len() >= 16 && bytes[..16].eq(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") {
+        let at: u64 = 8
+        while at + 8 <= bytes.len() {
+            let tag = bytes[at + 4..at + 8]
+            if tag.eq(b"acTL") { return "" }
+            if tag.eq(b"IDAT") { break }
+            at += 12 + std.bytes.load_u32_be(bytes, at).to_u64()
+        }
+        return "image/png"
+    }
+    if bmp_magic(bytes) { return "image/bmp" }
+    ""
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, tag: str, bytes: [u8]) {
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_str(tag)
+    out.push_bytes(bytes)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(tag), bytes))
+}
+
+priv fn bmp_png(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 54 || std.bytes.load_u32_le(bytes, 14) < 40 || std.bytes.load_u32_le(bytes, 30) != 0 { return .None }
+    let bpp = std.bytes.load_u16_le(bytes, 28)
+    if bpp != 24 && bpp != 32 { return .None }
+    let width = std.bytes.load_u32_le(bytes, 18).to_u64()
+    let signed = std.bytes.load_u32_le(bytes, 22).to_i32().to_i64()
+    let height = if signed < 0 { (-signed).to_u64() } else { signed.to_u64() }
+    if width == 0 || height == 0 || width > 2000 || height > 2000 { return .None }
+    let offset = std.bytes.load_u32_le(bytes, 10).to_u64()
+    let pixel = bpp.to_u64() / 8
+    let stride = ((width * pixel + 3) / 4) * 4
+    if offset + height * stride > bytes.len() { return .None }
+    let rgb = std.bytes.Bytes.with_capacity(height * (1 + width * 3))
+    for y in 0..height {
+        let row = if signed < 0 { y } else { height - 1 - y }
+        let at = offset + row * stride
+        rgb.push_byte(0)
+        for _ in 0..width {
+            rgb.push_byte(bytes[at + 2])
+            rgb.push_byte(bytes[at + 1])
+            rgb.push_byte(bytes[at])
+            at += pixel
+        }
+    }
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push_bytes(b"\x08\x02\x00\x00\x00")
+    let png = std.bytes.Bytes.new()
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    png_chunk(mut png, "IHDR", header)
+    png_chunk(mut png, "IDAT", std.compress.deflate.deflate_zlib(rgb))
+    png_chunk(mut png, "IEND", b"")
+    .Some(std.enc.base64_str(png, .Standard))
+}
+
+priv fn omitted(shown: str, mime: str) -> piwire.ToolResult {
+    piwire.ToolResult { text: "Read image file $shown [$mime]\n[Image omitted: could not be resized below the inline image size limit.]" }
+}
+
+priv fn image_result(fd: std.os.Fd, shown: str, mime: str, move bytes: std.bytes.Bytes, remaining: u64, cancelled: () -> bool) -> piwire.ToolResult needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let left = remaining
+    let bmp = mime == "image/bmp"
+    let max: u64 = if bmp { 16001024 } else { INPUT_LIMIT }
+    while left > 0 && bytes.len() < max {
+        check_stop(cancelled)?
+        let n = std.sys.Fs.read_some_max(fd, mut bytes, std.num.min(left, CHUNK))?
+        if n == 0 { break }
+        left -= n
+    }
+    if bytes.len() >= max { return omitted(shown, mime) }
+    let output = if bmp { "image/png" } else { mime.clone() }
+    let data = if bmp {
+        bmp_png(bytes) ?? return piwire.ToolResult { text: "Read image file $shown [$mime]\n[Image omitted: could not be converted to a supported inline image format.]" }
+    } else {
+        std.enc.base64_str(bytes, .Standard)
+    }
+    check_stop(cancelled)?
+    if data.len() >= BASE64_LIMIT { return omitted(shown, mime) }
+    let text = "Read image file $shown [$output]"
+    if bmp { text.push("\n[Image converted from image/bmp to image/png.]") }
+    let content = "[${piwire.text_block(text)},{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"$output\"}]"
+    piwire.ToolResult { text, content }
+}

@@ -1,0 +1,169 @@
+namespace pi
+
+priv fn rename_session(mut app: App, value: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let title = value.trim()
+    if title.is_empty() { return fail_command("Session name cannot be empty") }
+    persist(mut app, "{\"type\":\"session_info\",\"name\":${piwire.quote(title)}}")
+    if app.terminal && app.error.is_empty() {
+        piui.observe(mut app.ui, "{\"type\":\"session_info_changed\",\"name\":${piwire.quote(title)}}")
+    }
+    Reply { error: app.error.clone() }
+}
+
+priv fn change_level(mut app: App, action: str, level: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let levels: Vec<str> = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let next = level.clone()
+    if action == "cycle_thinking_level" {
+        for i in 0..levels.len() {
+            if levels[i] == app.opts.thinking { next = levels[(i + 1) % levels.len()].clone() }
+        }
+    }
+    if !levels.contains(next) { return fail_command("Invalid thinking level") }
+    app.opts.thinking = next.clone()
+    app.agent.thinking = next.clone()
+    if app.terminal { piui.observe(mut app.ui, "{\"type\":\"thinking_level_changed\",\"level\":${piwire.quote(next)}}") }
+    remember_settings(mut app)
+    if !app.error.is_empty() { return fail_command(app.error) }
+    if action == "cycle_thinking_level" { return ok("{\"level\":${piwire.quote(next)}}") }
+    Reply {}
+}
+
+priv fn select_row(mut opts: piwire.Options, item: str) {
+    opts.model = piwire.field(item, "id")
+    opts.api = piwire.field(item, "api")
+    if !opts.explicit_limit { opts.max_tokens = count(item, "maxTokens") }
+    let level = piwire.field(item, "thinkingLevel")
+    if !level.is_empty() && !opts.explicit_thinking { opts.thinking = level }
+}
+
+// A session, including one written by Pi, may name a model. It cannot choose
+// a new credential or endpoint. An explicit invocation wins over disk history.
+priv fn restore_selection(mut opts: piwire.Options, context: pistore.Projection) {
+    if !opts.explicit_model && context.provider == opts.provider && !context.model.is_empty() {
+        for item in opts.models {
+            if piwire.field(item, "provider") == opts.provider && piwire.field(item, "baseUrl") == opts.base_url && piwire.field(item, "id") == context.model {
+                let saved = item.clone()
+                select_row(mut opts, saved)
+                break
+            }
+        }
+    }
+    if !opts.explicit_thinking { opts.thinking = context.thinking.clone() }
+}
+
+// An RPC client can select a model but cannot redirect existing credentials to a new origin.
+priv fn change_model(mut app: App, action: str, provider: str, id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let choices: Vec<str> = []
+    let current: u64 = 0
+    for item in app.opts.models {
+        if piwire.field(item, "provider") != app.opts.provider || piwire.field(item, "baseUrl") != app.opts.base_url { continue }
+        if piwire.field(item, "id") == app.opts.model { current = choices.len() }
+        choices.push(item.clone())
+    }
+    let next = ""
+    if action == "cycle_model" {
+        if choices.len() < 2 { return ok("null") }
+        next = choices[(current + 1) % choices.len()].clone()
+    } else if provider == app.opts.provider {
+        for item in choices {
+            if piwire.field(item, "id") == id { next = item.clone() }
+        }
+    }
+    if next.is_empty() { return fail_command("Model not found on the current provider and endpoint") }
+    select_row(mut app.opts, next)
+    app.agent.model = app.opts.model.clone()
+    app.agent.api = app.opts.api.clone()
+    app.agent.thinking = app.opts.thinking.clone()
+    app.agent.system = piagent.system_prompt(app.opts)
+    remember_settings(mut app)
+    if !app.error.is_empty() { return fail_command(app.error) }
+    if app.terminal {
+        // Changing providers' model metadata isn't a session switch. Keep
+        // the editor's draft, undo stack, queues and scrollback intact.
+        ui_model(mut app)
+    }
+    if action == "cycle_model" { return ok("{\"model\":$next,\"thinkingLevel\":${piwire.quote(app.opts.thinking)},\"isScoped\":${app.opts.scoped}}") }
+    ok(next)
+}
+
+priv fn slash(mut app: App, command: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let sep = command.find(" ") ?? command.len()
+    let cmd = command[..sep].clone()
+    let arg = command[sep..].trim()
+    if cmd is "/exit" | "/quit" { app.quit = true; return }
+    if cmd is "/abort" | "/cancel" { app.interrupt = true; return }
+    if cmd == "/help" {
+        notice(mut app, "/new   /resume [file or id]   /session   /name NAME   /tree [entry]   /fork ENTRY   /clone   /compact   /export [file]   /model [id]   /thinking LEVEL   /settings   /hotkeys   /abort   /quit")
+        if !app.opts.extensions.is_empty() { notice(mut app, "Extensions: /reload  ${std.text.join(app.host.commands, "  ")}") }
+        return
+    }
+    if cmd == "/hotkeys" {
+        notice(mut app, "Enter: submit / steer · Alt+Enter: queue follow-up · Escape: abort · Ctrl+P: next model · Ctrl+O: expand · Ctrl+T: thinking · ! command: Bash · !! command: local only · Ctrl+D: exit")
+        return
+    }
+    if cmd == "/settings" {
+        let tools = std.text.join(app.opts.tools, ", ")
+        notice(mut app, "${app.opts.provider}/${app.opts.model} · ${app.opts.api}\n${app.opts.theme} · ${app.opts.tui_mode} · thinking: ${app.opts.thinking}\nBuilt-in tools: $tools\nProject trusted: ${app.opts.trusted} · Auto-compaction: ${app.auto_compact}")
+        return
+    }
+    if cmd == "/session" {
+        let message = "${app.session.id}  ·  ${app.agent.messages.len()} messages\n${app.session.path}"
+        notice(mut app, message)
+        return
+    }
+    if cmd == "/model" && arg.is_empty() {
+        let available: Vec<str> = []
+        for item in app.opts.models {
+            if piwire.field(item, "provider") == app.opts.provider && piwire.field(item, "baseUrl") == app.opts.base_url {
+                available.push(piwire.field(item, "id"))
+            }
+        }
+        notice(mut app, "${app.opts.provider}: ${std.text.join(available, ", ")}\nUse /model ID or Ctrl+P to cycle.")
+        return
+    }
+    if (cmd == "/tree" || cmd == "/fork") && arg.is_empty() {
+        let parts: Vec<str> = []
+        for entry in app.session.entries {
+            let message = piwire.raw(entry, "message")
+            if message.is_empty() { continue }
+            let prefix = piwire.field(entry, "id")
+            let role = piwire.field(message, "role")
+            let text = piwire.text(message).replace("\n", " ")
+            let limit = text.floor_char_boundary(std.num.min<u64>(text.len(), 76))
+            parts.push("$prefix  $role  ${text[..limit]}")
+        }
+        notice(mut app, std.text.join(parts, "\n"))
+        return
+    }
+    if app.agent.phase != .Idle || app.compact.active || app.shell.active { notice(mut app, "Wait for the current run or press Escape."); return }
+    if cmd == "/compact" {
+        app.compact = checkpoint_plan(app.session, arg, 20000)
+        if !app.compact.active { notice(mut app, "Nothing to compact (session too small)") }
+        return
+    }
+    let reply = match cmd {
+        "/export" => export_session(app, arg)
+        "/new" | "/clear" => switch(mut app, "new", "")
+        "/resume" => switch(mut app, "open", arg)
+        "/clone" => switch(mut app, "clone", "")
+        "/fork" => switch(mut app, "fork", arg)
+        "/tree" => switch(mut app, "tree", arg)
+        "/name" => rename_session(mut app, arg)
+        "/thinking" => change_level(mut app, "set_thinking_level", arg)
+        "/cycle-model" => change_model(mut app, "cycle_model", "", "")
+        "/model" => {
+            let family = app.opts.provider.clone()
+            let id = if arg.starts_with("$family/") { arg[family.len() + 1..].clone() } else { arg.clone() }
+            change_model(mut app, "set_model", family, id)
+        }
+        _ => {
+            if picli.expand(app.opts, command) != command { begin(mut app, command) }
+            else { notice(mut app, "Unknown command: $cmd. Try /help.") }
+            return
+        }
+    }
+    if !reply.error.is_empty() { notice(mut app, reply.error) }
+    else if cmd == "/export" { notice(mut app, piwire.field(reply.data, "path")) }
+    else if cmd == "/fork" { notice(mut app, piwire.field(reply.data, "text")) }
+    else { notice(mut app, "$cmd OK") }
+}

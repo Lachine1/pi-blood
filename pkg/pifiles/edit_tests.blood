@@ -1,0 +1,207 @@
+// tools.test.ts: matching, atomicity, fuzzy normalization, CR/LF seams and BOM.
+namespace pifiles
+
+test "edit: legacy input yields the Pi result, display diff and applicable unified patch" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "Hello, world!")?
+        let result = replace_at_path("f", "world", "testing", ".")
+        assert !result.is_error
+        assert result.text == "Successfully replaced 1 block(s) in f."
+        assert std.sys.Fs.read_text("f")? == "Hello, testing!"
+        assert piwire.field(result.details, "diff") == "-1 Hello, world!\n+1 Hello, testing!"
+        assert piwire.raw(result.details, "firstChangedLine") == "1"
+        let patch = piwire.field(result.details, "patch")
+        assert patch.starts_with("--- f\n+++ f\n@@ -1")
+        assert patch.ends_with("-Hello, world!\n\\ No newline at end of file\n+Hello, testing!\n\\ No newline at end of file\n")
+    }
+}
+
+test "edit: stringified array, object, stringified object and appended legacy replacement" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "alpha beta gamma delta")?
+        let a = invoke("edit", r#"{"path":"f","edits":"[{\"oldText\":\"delta\",\"newText\":\"D\"}]","oldText":"beta","newText":"B"}"#, ".")
+        assert a.text == "Successfully replaced 2 block(s) in f."
+        let b = invoke("edit", r#"{"path":"f","edits":{"oldText":"alpha","newText":"A"}}"#, ".")
+        assert !b.is_error
+        let c = invoke("edit", r#"{"path":"f","edits":"{\"oldText\":\"gamma\",\"newText\":\"G\"}"}"#, ".")
+        assert !c.is_error
+        assert std.sys.Fs.read_text("f")? == "A B G D"
+    }
+}
+
+test "edit: disjoint replacements are matched against the original, not sequentially" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "foo\nbar\nbaz\n")?
+        let result = invoke("edit", r#"{"path":"f","edits":[{"oldText":"foo\n","newText":"foo bar\n"},{"oldText":"bar\n","newText":"BAR\n"}]}"#, ".")
+        assert result.text == "Successfully replaced 2 block(s) in f."
+        assert std.sys.Fs.read_text("f")? == "foo bar\nBAR\nbaz\n"
+        assert piwire.field(result.details, "patch") == "--- f\n+++ f\n@@ -1,3 +1,3 @@\n-foo\n-bar\n+foo bar\n+BAR\n baz\n"
+        assert piwire.field(result.details, "diff") == "-1 foo\n-2 bar\n+1 foo bar\n+2 BAR\n 3 baz"
+    }
+}
+
+test "edit: duplicate, nested, stale, malformed and unchanged batches never partially write" {
+    provide { std.sys.MemFs } {
+        let before = "one\ntwo\nthree\nrepeat\nrepeat\nrepeat\n"
+        std.sys.write_text("f", before)?
+        let inputs: Vec<(str, str)> = [
+            (r#"[{"oldText":"one","newText":"X"},{"oldText":"X","newText":"Y"}]"#, "Could not find edits[1] in f. The oldText must match exactly including all whitespace and newlines."),
+            (r#"[{"oldText":"two\nthree\n","newText":"Z"},{"oldText":"one\ntwo\n","newText":"A"}]"#, "edits[1] and edits[0] overlap in f. Merge them into one edit or target disjoint regions."),
+            (r#"[{"oldText":"one","newText":"X"},{"oldText":"repeat","newText":"Y"}]"#, "Found 3 occurrences of edits[1] in f. Each oldText must be unique. Please provide more context to make it unique."),
+            (r#"[{"oldText":"one","newText":"X"},{"oldText":"","newText":"Y"}]"#, "edits[1].oldText must not be empty in f."),
+            (r#"[{"oldText":"one","newText":"one"},{"oldText":"two","newText":"two"}]"#, "No changes made to f. The replacements produced identical content."),
+            (r#"[{"oldText":"one","newText":"X"},{"oldText":"two"}]"#, "edits.1.newText: missing"),
+            (r#"[{"oldText":"one","newText":"X"},false]"#, "edits.1: expected object"),
+        ]
+        for item in inputs {
+            let call = "{\"path\":\"f\",\"edits\":${item.0}}"
+            let result = invoke("edit", call, ".")
+            assert result.is_error && result.text.contains(item.1)
+            assert std.sys.Fs.read_text("f")? == before
+        }
+    }
+}
+
+test "edit: empty files, empty needles and identical output report errors, deletion is allowed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "")?
+        assert replace_at_path("f", "", "X", ".").text == "oldText must not be empty in f."
+        assert replace_at_path("f", "x", "X", ".").text == "Could not find the exact text in f. The old text must match exactly including all whitespace and newlines."
+        assert std.sys.Fs.read_text("f")? == ""
+        std.sys.write_text("f", "a\n")?
+        assert replace_at_path("f", "a", "a", ".").text.starts_with("No changes made to f. The replacement produced identical content.")
+        let removed = replace_at_path("f", "a\n", "", ".")
+        assert !removed.is_error && std.sys.Fs.read_text("f")? == ""
+        assert piwire.field(removed.details, "patch").contains("+0,0 @@\n-a\n")
+    }
+}
+
+test "edit: fuzzy matching covers Unicode compatibility, quotes, spaces, dashes and line tails" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(str, str)> = [
+            ("line one   \nline two  \n", "line one\nline two\n"),
+            ("你好，世界\n你好（世界）\n", "你好,世界\n你好(世界)\n"),
+            ("ＡＢＣ１２３\ncafe\u{301}\n", "ABC123\ncafé\n"),
+            ("console.log(‘hello’);\n", "console.log('hello');\n"),
+            ("const msg = “Hello World”;\n", "const msg = \"Hello World\";\n"),
+            ("range: 1–5\nbreak—here\n", "range: 1-5\nbreak-here\n"),
+            ("hello\u{a0}world\n", "hello world\n"),
+            ("ﬁle ⁺ ²\n", "file + 2\n"),
+        ]
+        for item in cases {
+            std.sys.write_text("f", "before   \n${item.0}after   \n")?
+            let r = replace_at_path("f", item.1, "after\n", ".")
+            assert r.text == "Successfully replaced 1 block(s) in f."
+            assert std.sys.Fs.read_text("f")? == "before   \nafter\nafter   \n"
+        }
+    }
+}
+
+test "edit: exact match keeps the rest of the line, fuzzy edits share one normalized line" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "‘quoted’ keep   \nfor ‘two’ and ―three―   \n")?
+        assert !replace_at_path("f", "keep", "KEPT", ".").is_error
+        assert std.sys.Fs.read_text("f")? == "‘quoted’ KEPT   \nfor ‘two’ and ―three―   \n"
+        let r = invoke("edit", r#"{"path":"f","edits":[{"oldText":"'two'","newText":"TWO"},{"oldText":"-three-","newText":"THREE"}]}"#, ".")
+        assert !r.is_error
+        assert std.sys.Fs.read_text("f")? == "‘quoted’ KEPT   \nfor TWO and THREE\n"
+    }
+}
+
+test "edit: fuzzy duplicates reject even when exactly one spelling is an exact match" {
+    provide { std.sys.MemFs } {
+        let before = "\u{feff}hello\r\nworld  \r\n---\r\nhello\nworld\n"
+        std.sys.write_text("f", before)?
+        let conflict = replace_at_path("f", "hello\nworld\n", "ok\n", ".")
+        assert conflict.is_error
+        assert conflict.text == "Found 2 occurrences of the text in f. The text must be unique. Please provide more context to make it unique."
+        assert std.sys.Fs.read_text("f")? == before
+    }
+}
+
+test "edit: mixed endings and BOM survive edits, inserted lines inherit local endings" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "\u{feff}lf1\nlf2\ncr1\r\ncr2\r\n")?
+        let r = invoke("edit", r#"{"path":"f","edits":[{"oldText":"cr1\n","newText":"C\nD\n"},{"oldText":"lf1\n","newText":"A\r\nB\n"}]}"#, ".")
+        assert !r.is_error
+        assert std.sys.Fs.read_text("f")? == "\u{feff}A\nB\nlf2\nC\r\nD\r\ncr2\r\n"
+        assert !piwire.field(r.details, "patch").contains("\r")
+        assert !piwire.field(r.details, "patch").contains("\u{feff}")
+        std.sys.write_text("f", "a\r\nfoo   \r\nb\n")?
+        assert !replace_at_path("f", "foo\n", "FOO\n", ".").is_error
+        assert std.sys.Fs.read_text("f")? == "a\r\nFOO\r\nb\n"
+    }
+}
+
+test "edit: lone CR never merges at a splice seam, unterminated lines inherit last ending" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(str, str, str)> = [
+            ("a\rb\nc", "\nB", "a\r\n\nB\nc"),
+            ("a\rb\nc", "", "a\r\n\nc"),
+            ("a\rb\rc", "x\nY", "a\rx\rY\rc"),
+            ("a\r\nb", "x\nY", "a\r\nx\r\nY"),
+            ("a\rb\nX = 1\n", "B", "a\rB\nX = 1\n"),
+        ]
+        for item in cases {
+            std.sys.write_text("f", item.0)?
+            assert !replace_at_path("f", "b", item.1, ".").is_error
+            assert std.sys.Fs.read_text("f")? == item.2
+        }
+    }
+}
+
+test "edit: changed files are rejected before the write, even if the replacement has the same size" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "abc")?
+        let fd = std.sys.Fs.open("f", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let snapshot = std.sys.Fs.stat_fd(fd)?
+        let _ = std.sys.Fs.write_at(fd, 0, "XYZ")?
+        assert !still_current(fd, "f", snapshot, "abc", { => false })?
+        assert std.sys.Fs.read_text("f")? == "XYZ"
+    }
+}
+
+test "edit: preflight diff failure, cancellation and invalid UTF-8 do not write" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("f", "abc")?
+        let failed = replace_at_path("f", "abc", "\n".repeat(300001), ".")
+        assert failed.is_error && failed.text.contains("diff exceeds preview limits")
+        assert std.sys.Fs.read_text("f")? == "abc"
+        let call = piwire.Call { id: "ed", name: "edit", args: r#"{"path":"f","oldText":"abc","newText":"ABC"}"# }
+        let polls: u64 = 0
+        let aborted = run(call, ".", { =>
+            polls += 1
+            polls >= 7
+        }, { _ => () })
+        assert aborted.is_error && aborted.text == "Operation aborted"
+        assert std.sys.Fs.read_text("f")? == "abc"
+        let invalid: Vec<u8> = b"abc\xff"
+        std.sys.Fs.write("f", invalid)?
+        assert replace_at_path("f", "abc", "ABC", ".").is_error
+        let original = std.sys.Fs.read("f")?
+        assert original.view_of().eq(invalid)
+    }
+}
+
+test "edit: written bytes always normalize to the diff across mixed line endings and seams" {
+    let endings: Vec<str> = ["\n", "\r\n", "\r", ""]
+    let words: Vec<str> = ["", "\n", "X\n", "\nY", "\n\n", "Z"]
+    for a in endings {
+        for b in endings {
+            for c in endings {
+                let raw = "a${a}b${b}c$c"
+                let base = to_lf(raw)
+                for start in 0..base.len() {
+                    for end in (start + 1)..=base.len() {
+                        for word in words {
+                            let changes: Vec<Replacement> = [Replacement { start, end, text: word.clone() }]
+                            let final_text = restore_endings(raw, changes)
+                            assert to_lf(final_text) == "${base[..start]}$word${base[end..]}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

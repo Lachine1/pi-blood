@@ -1,0 +1,362 @@
+// Resolve Pi provider/model references against a strictly local catalog. Neither
+// credentials nor provider configuration objects cross the public model boundary.
+namespace picli
+
+priv struct Model {
+    priv provider: str
+    priv id: str
+    priv name: str = ""
+    priv api: str = "openai-completions"
+    priv base_url: str = ""
+    priv max_tokens: u64 = 0
+    priv context_window: u64 = 0
+    priv cost: str = ""
+    priv reasoning: bool = false
+    priv thinking: str = ""
+}
+
+priv fn reference(model: Model) -> str { "${model.provider}/${model.id}" }
+
+priv fn model_json(model: Model) -> str {
+    let out = "{\"provider\":${piwire.quote(model.provider)},\"id\":${piwire.quote(model.id)}"
+    out.push(",\"api\":${piwire.quote(model.api)},\"baseUrl\":${piwire.quote(model.base_url)}")
+    if !model.name.is_empty() { out.push(",\"name\":${piwire.quote(model.name)}") }
+    if model.max_tokens > 0 { out.push(",\"maxTokens\":${model.max_tokens}") }
+    if model.context_window > 0 { out.push(",\"contextWindow\":${model.context_window}") }
+    if !model.cost.is_empty() { out.push(",\"cost\":${model.cost}") }
+    if !model.thinking.is_empty() { out.push(",\"thinkingLevel\":${piwire.quote(model.thinking)}") }
+    out.push(",\"reasoning\":${model.reasoning}}")
+    out
+}
+
+priv fn provider_env(provider: str, suffix: str) -> str needs { std.sys.Env } {
+    let prefix = std.text.ascii_upper_str(provider.replace("-", "_"))
+    for i in 0..prefix.len() {
+        if prefix.byte(i) != '_' && !std.text.is_ascii_alnum(prefix.byte(i)) { return "" }
+    }
+    environment("${prefix}_$suffix")
+}
+
+// Do not put URL credentials or query tokens in --list-models or session events.
+priv fn check_base(url: str) fails { UsageError } {
+    if url.is_empty() { return }
+    let http = url.starts_with("https://") || url.starts_with("http://")
+    let start = if url.starts_with("https://") { 8 } else { 7 }
+    if !http || url.len() <= start || url.byte(start) == '/' || url.contains("@") || url.contains("?") || url.contains("#") {
+        fail UsageError { message: "Invalid base URL: use an http(s) API root without credentials, query or fragment" }
+    }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) == 127 { fail UsageError { message: "Invalid whitespace or control character in API base URL" } }
+    }
+}
+
+priv fn model_row(provider: str, id: str, parent: std.json.Value, item: std.json.Value) -> Model needs { std.sys.Env } fails { UsageError } {
+    let row = Model { provider: provider.clone(), id: id.clone(), name: string_field(item, "name") }
+    let api = string_field(item, "api")
+    if api.is_empty() { api = string_field(parent, "api") }
+    if api.is_empty() && same_provider(provider, "anthropic") { api = "anthropic-messages" }
+    if !api.is_empty() { row.api = api }
+    row.base_url = provider_env(provider, "BASE_URL")
+    if row.base_url.is_empty() { row.base_url = string_field(item, "baseUrl") }
+    if row.base_url.is_empty() { row.base_url = string_field(parent, "baseUrl") }
+    if row.base_url.is_empty() && provider == "openai" { row.base_url = "https://api.openai.com/v1" }
+    if row.base_url.is_empty() && same_provider(provider, "anthropic") { row.base_url = "https://api.anthropic.com" }
+    check_base(row.base_url)?
+    if item.get_view("maxTokens") is .Some(n) { row.max_tokens = n.as_u64() ?? 0 }
+    if item.get_view("contextWindow") is .Some(n) { row.context_window = n.as_u64() ?? 0 }
+    if item.get_view("reasoning") is .Some(v) { row.reasoning = v.as_bool() ?? false }
+    row
+}
+
+priv fn catalog(providers: std.json.Value) -> Vec<Model> needs { std.sys.Env } fails { UsageError } {
+    let models: Vec<Model> = []
+    if providers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let provider = keys.get(i).trim()
+            if provider == "portfixture" { continue }
+            if provider.is_empty() || !values.get(i).is_object() { fail UsageError { message: "Invalid provider entry in models.json" } }
+            let .Some(items) = values.get(i).get_view("models") else { continue }
+            if !items.is_array() { fail UsageError { message: "Invalid models.json: models must be an array" } }
+            for j in 0..items.len() {
+                let .Some(item) = items.at_view(j) else { continue }
+                let kind = string_field(item, "type")
+                if !kind.is_empty() && kind != "chat" { continue }
+                let id = string_field(item, "id").trim()
+                if id.is_empty() { fail UsageError { message: "Invalid models.json: missing model id" } }
+                let row = model_row(provider, id, values.get(i), item)?
+                models.push(row)
+            }
+        }
+    }
+    // Preserve these two compatibility aliases, including the default API.
+    let builtin: Vec<str> = ["gpt-4o-mini", "gpt-4o"]
+    let openai = providers.get("openai") ?? .Null
+    let overrides = openai.get("modelOverrides") ?? .Null
+    for id in builtin {
+        if models.any({ m => m.provider == "openai" && m.id == id }) { continue }
+        let row = model_row("openai", id, openai, overrides.get(id) ?? .Null)?
+        models.push(row)
+    }
+    extend_catalog(mut models, providers)?
+    models
+}
+
+priv fn suffix(text: str) -> (str, str) {
+    let colon = text.rfind(":") ?? text.len()
+    if colon < text.len() && thinking_level(text[colon + 1..]) { return (text[..colon].clone(), text[colon + 1..].clone()) }
+    (text.clone(), "")
+}
+
+// A known provider prefix pins the destination even if another provider's
+// opaque ID is identical. An explicit --provider still owns the entire ID.
+priv fn provider_prefix(models: Vec<Model>, text: str) -> str {
+    let slash = text.find("/") ?? text.len()
+    if slash == 0 || slash == text.len() { return "" }
+    let prefix = text[..slash]
+    if same_provider(prefix, "anthropic") { return "anthropic" }
+    for row in models {
+        if same_provider(prefix, row.provider) { return row.provider.clone() }
+    }
+    ""
+}
+
+priv fn scope_models(models: Vec<Model>, patterns: Vec<str>) -> Vec<Model> {
+    let result: Vec<Model> = []
+    for pattern in patterns {
+        let parts = suffix(pattern)
+        let query = std.text.ascii_lower_str(parts.0)
+        let provider = provider_prefix(models, query)
+        let exact = models.any { m => (provider.is_empty() || same_provider(m.provider, provider)) &&
+            (std.text.eq_ignore_ascii_case(m.id, query) || std.text.eq_ignore_ascii_case(reference(m), query)) }
+        for model in models {
+            if !provider.is_empty() && !same_provider(model.provider, provider) { continue }
+            let id = std.text.ascii_lower_str(model.id)
+            let key = std.text.ascii_lower_str(reference(model))
+            let hit = if query.contains("*") {
+                wildcard(query, key) || wildcard(query, id)
+            } else if exact {
+                key == query || id == query
+            } else {
+                key.contains(query) || std.text.ascii_lower_str(model.name).contains(query)
+            }
+            if hit && !result.any({ m => m.id == model.id && m.provider == model.provider }) {
+                let scoped = model.clone()
+                scoped.thinking = parts.1.clone()
+                result.push(scoped)
+            }
+        }
+    }
+    result
+}
+
+priv fn same_provider(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+// Exact provider/id takes precedence, then exact bare ID, then substrings.
+// Never choose a credential destination by catalog order on a provider tie.
+priv fn lookup(models: Vec<Model>, provider: str, text: str, fuzzy: bool) -> Option<Model> fails { UsageError } {
+    let query = std.text.ascii_lower_str(text)
+    let best: Option<Model> = .None
+    let tied = false
+    let score: u64 = 0
+    for row in models {
+        if !provider.is_empty() && !same_provider(row.provider, provider) { continue }
+        let id = std.text.ascii_lower_str(row.id)
+        let full = std.text.ascii_lower_str(reference(row))
+        let rank: u64 = if full == query { 3 } else if id == query { 2 } else if fuzzy && (
+            id.contains(query) || (query.contains("/") && full.contains(query)) ||
+            std.text.ascii_lower_str(row.name).contains(query)
+        ) { 1 } else { 0 }
+        if rank == 0 || rank < score { continue }
+        if rank == score && best is .Some(found) {
+            if !same_provider(found.provider, row.provider) { tied = true }
+            if row.id <= found.id { continue }
+        } else {
+            tied = false
+        }
+        score = rank
+        best = .Some(row.clone())
+    }
+    if tied { fail UsageError { message: "Model is ambiguous across providers. Use --provider or provider/model." } }
+    best
+}
+
+priv fn custom_model(text: str, provider_hint: str, providers: std.json.Value) -> Model needs { std.sys.Env } fails { UsageError } {
+    let provider = provider_hint.clone()
+    let id = text.clone()
+    let slash = text.find("/") ?? text.len()
+    if slash < text.len() {
+        let prefix = text[..slash]
+        // With an explicit --provider, slashes can be part of an opaque model
+        // ID (for example an OpenRouter family/name). Strip only that prefix.
+        if provider.is_empty() || same_provider(provider, prefix) {
+            provider = prefix.clone()
+            id = text[slash + 1..].clone()
+        }
+    }
+    if id.is_empty() || slash == 0 { fail UsageError { message: "--model requires a non-empty [provider/]id" } }
+    if provider.is_empty() || same_provider(provider, "openai") { provider = "openai" }
+    if same_provider(provider, "anthropic") { provider = "anthropic" }
+    let parent = providers.get(provider) ?? .Null
+    model_row(provider, id, parent, .Null)?
+}
+
+priv fn choose_model(models: Vec<Model>, providers: std.json.Value, provider: str, text: str) -> Model needs { std.sys.Env } fails { UsageError } {
+    let target = if provider.is_empty() { provider_prefix(models, text) } else { provider.clone() }
+    if lookup(models, target, text, false)? is .Some(exact) { return exact }
+    let parts = suffix(text)
+    if parts.0.is_empty() || parts.0.ends_with("/") || (provider.is_empty() && parts.0.starts_with("/")) {
+        fail UsageError { message: "--model requires a non-empty [provider/]id before :thinking" }
+    }
+    let row = if lookup(models, target, parts.0, true)? is .Some(found) {
+        found
+    } else {
+        custom_model(parts.0, target, providers)?
+    }
+    row.thinking = parts.1.clone()
+    row
+}
+
+priv fn model_thinking(row: Model, cfg: Settings, flags: Flags) -> str {
+    if !flags.thinking.is_empty() { return flags.thinking.clone() }
+    if !row.thinking.is_empty() { return row.thinking.clone() }
+    let id = reference(row)
+    if cfg.project.get_view("modelThinkingLevels") is .Some(project) {
+        let level = string_field(project, id)
+        if thinking_level(level) { return level }
+    }
+    if cfg.user.get_view("modelThinkingLevels") is .Some(user) {
+        let level = string_field(user, id)
+        if thinking_level(level) { return level }
+    }
+    let level = setting(cfg, "defaultThinkingLevel")
+    if thinking_level(level) { level } else { "off" }
+}
+
+priv fn resolve_key(provider: str, providers: std.json.Value, flags: Flags) -> str needs { std.sys.Env } fails { UsageError } {
+    if !flags.api_key.is_empty() { return flags.api_key.clone() }
+    let .Some(config) = providers.get_view(provider) else { return provider_env(provider, "API_KEY") }
+    let spec = string_field(config, "apiKey")
+    if spec.is_empty() { return provider_env(provider, "API_KEY") }
+    if spec.starts_with("!") {
+        fail UsageError { message: "API key commands are not supported. Supply --api-key or an environment variable." }
+    }
+    if spec.starts_with(r"$$") || spec.starts_with("$!") { return spec[1..].clone() }
+    if spec.starts_with("$") {
+        let name = if spec.starts_with(r"${") && spec.ends_with("}") { spec[2..spec.len() - 1] } else { spec[1..] }
+        let key = environment(name)
+        if key.is_empty() { fail UsageError { message: "Unset API key environment variable referenced by models.json" } }
+        return key
+    }
+    // Older Pi configurations use a bare environment variable name. Otherwise
+    // this is an explicit literal apiKey from the agent-owned provider file.
+    if spec.ends_with("_KEY") || spec.ends_with("_TOKEN") { return environment(spec) }
+    spec
+}
+
+priv fn fixture_model(mut opts: piwire.Options, flags: Flags) -> bool fails { UsageError } {
+    let selected = flags.model == "portfixture/offline" || (flags.provider == "portfixture" && flags.model == "offline")
+    if opts.fixture.is_empty() && !selected { return false }
+    if (!flags.model.is_empty() && !selected) || (!flags.provider.is_empty() && flags.provider != "portfixture") {
+        fail UsageError { message: "--fixture requires --model portfixture/offline (or omit --model)" }
+    }
+    opts.offline = true
+    opts.provider = "portfixture"
+    opts.model = "offline"
+    opts.api = "faux"
+    opts.models.push(model_json(Model { provider: "portfixture", id: "offline", api: "faux", context_window: 128000, max_tokens: 16384 }))
+    true
+}
+
+priv fn resolve_model(mut opts: piwire.Options, flags: Flags, cfg: Settings) needs { std.sys.Env, std.sys.Fs } fails { UsageError } {
+    opts.explicit_limit = flags.max_tokens.is_some()
+    opts.explicit_model = !flags.model.is_empty() || !flags.api.is_empty() || !opts.fixture.is_empty() || !environment("PI_MODEL").is_empty()
+    opts.explicit_thinking = !flags.thinking.is_empty()
+    if fixture_model(mut opts, flags)? { return }
+    let doc = config_file(opts.agent_dir, "models.json")?
+    let providers = doc.get("providers") ?? .Null
+    if !providers.is_null() && !providers.is_object() { fail UsageError { message: "Invalid models.json: providers must be an object" } }
+    let models = catalog(providers)?
+    if opts.action == "list-models" {
+        let query = std.text.ascii_lower_str(flags.search)
+        for row in models {
+            if !flags.provider.is_empty() && !same_provider(row.provider, flags.provider) { continue }
+            if std.text.ascii_lower_str(reference(row)).contains(query) || std.text.ascii_lower_str(row.name).contains(query) {
+                opts.models.push(model_json(row))
+            }
+        }
+        return
+    }
+    let patterns = if !flags.scope.is_empty() { flags.scope.clone() } else if cfg.project.get_view("enabledModels").is_some() {
+        string_list(cfg.project, "enabledModels")?
+    } else { string_list(cfg.user, "enabledModels")? }
+    let scoped = scope_models(models, patterns)
+    opts.scoped = !scoped.is_empty()
+    if !flags.scope.is_empty() && scoped.is_empty() { fail UsageError { message: "--models matched no models. See --list-models." } }
+    let provider = flags.provider.clone()
+    let text = flags.model.clone()
+    if text.is_empty() {
+        provider = environment("PI_PROVIDER")
+        text = environment("PI_MODEL")
+        if text.is_empty() {
+            if provider.is_empty() { provider = setting(cfg, "defaultProvider") }
+            text = if provider.is_empty() { environment("OPENAI_MODEL") } else { provider_env(provider, "MODEL") }
+            if text.is_empty() { text = setting(cfg, "defaultModel") }
+        }
+    }
+    let chosen = if !text.is_empty() {
+        choose_model(models, providers, provider, text)?
+    } else if !scoped.is_empty() {
+        // Catalog order is a fallback, not a saved preference.
+        scoped[0].clone()
+    } else {
+        for row in models {
+            if provider.is_empty() || same_provider(row.provider, provider) { break row.clone() }
+        } else {
+            fail UsageError { message: "No model configured for the provider. Use --model or --list-models." }
+        }
+    }
+    if !scoped.is_empty() && flags.model.is_empty() && !text.is_empty() {
+        let saved = reference(chosen)
+        chosen = scoped[0].clone()
+        for row in scoped {
+            if reference(row) == saved { chosen = row.clone() }
+        }
+    }
+    if same_provider(chosen.provider, "portfixture") {
+        fail UsageError { message: "The test provider requires explicit --model portfixture/offline or --fixture PATH" }
+    }
+    if !flags.api.is_empty() { chosen.api = flags.api.clone() }
+    let changed_root = !flags.base_url.is_empty() && flags.base_url != chosen.base_url
+    if changed_root {
+        chosen.cost.clear()
+        chosen.base_url = flags.base_url.clone()
+    }
+    if chosen.base_url.is_empty() {
+        fail UsageError { message: "Unknown provider or missing API base URL. Use --base-url or configure models.json." }
+    }
+    check_base(chosen.base_url)?
+    opts.provider = chosen.provider.clone()
+    opts.model = chosen.id.clone()
+    opts.api = chosen.api.clone()
+    opts.base_url = chosen.base_url.clone()
+    opts.thinking = model_thinking(chosen, cfg, flags)
+    if !chosen.thinking.is_empty() { opts.explicit_thinking = true }
+    if opts.max_tokens == 0 { opts.max_tokens = chosen.max_tokens }
+    // A CLI destination change must opt in to a key, not forward a stored one.
+    opts.api_key = if changed_root { flags.api_key.clone() } else { resolve_key(opts.provider, providers, flags)? }
+    if opts.api_key.contains("\r") || opts.api_key.contains("\n") || opts.api_key.contains("\0") {
+        fail UsageError { message: "Invalid control character in API key" }
+    }
+    if !scoped.is_empty() { models = scoped }
+    let active = reference(chosen)
+    let seen = false
+    for row in models {
+        if reference(row) == active {
+            opts.models.push(model_json(chosen))
+            seen = true
+        } else {
+            opts.models.push(model_json(row))
+        }
+    }
+    if !seen { opts.models.push(model_json(chosen)) }
+}

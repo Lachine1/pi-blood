@@ -1,0 +1,241 @@
+namespace picli
+
+// The global file is loaded first; neither a project nor a provider definition
+// in it can grant itself trust. Project settings are never a credential source.
+priv struct Settings {
+    priv home: str
+    priv user: std.json.Value
+    priv project: std.json.Value = .Null
+    priv project_dir: str = ""
+    priv ancestors: Vec<str> = []
+}
+
+priv fn environment(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn absolute_path(base: str, path: str, home: str) -> str {
+    if path == "~" && !home.is_empty() { return home.clone() }
+    if path.starts_with("~/") && !home.is_empty() { return std.path.normalize(std.path.join(home, path[2..].clone())) }
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(base, path))
+}
+
+priv fn within(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/") || (root == "/" && path.starts_with("/"))
+}
+
+priv fn canonical_dir(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let resolved = std.path.resolve(path) ?? std.path.normalize(path)
+    if resolved.len() > 1 && resolved.ends_with("/") { return resolved.strip_suffix("/") ?? resolved.clone() }
+    resolved
+}
+
+// Bound every read and require a regular file (in particular never block on a
+// named pipe). Auto-discovered files may not redirect through a final symlink.
+priv fn file_text(path: str, explicit: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = if explicit {
+        std.sys.Fs.read_regular_bounded(path, 16777216)?
+    } else {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 4194304)?
+    }
+    let text = bytes.to_str()?
+    if text.starts_with("\u{feff}") { return text[3..].clone() }
+    text
+}
+
+priv fn config_file(dir: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { UsageError } {
+    let path = std.path.join(dir, name)
+    if !(std.sys.Fs.exists(path) ?? false) { return .Null }
+    let text = file_text(path, false) catch {
+        _ => fail UsageError { message: "Cannot read UTF-8 configuration: $path" }
+    }
+    let doc = std.json.Value.parse(text) ?? .Null
+    if !doc.is_object() { fail UsageError { message: "Invalid $path: expected a JSON object" } }
+    doc
+}
+
+priv fn string_field(doc: std.json.Value, key: str) -> str {
+    if doc.get_view(key) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+
+priv fn string_list(doc: std.json.Value, key: str) -> Vec<str> fails { UsageError } {
+    let values: Vec<str> = []
+    let .Some(items) = doc.get_view(key) else { return values }
+    if !items.is_array() { fail UsageError { message: "Invalid $key: expected a list of strings in settings.json" } }
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(entry) {
+            let .Some(s) = entry.as_str() else { fail UsageError { message: "Invalid $key entry in settings.json: expected text" } }
+            if !s.trim().is_empty() { values.push(s.trim()) }
+        }
+    }
+    values
+}
+
+priv fn setting(cfg: Settings, key: str) -> str {
+    if cfg.project.get_view(key) is .Some(value) { return value.as_str() ?? "" }
+    string_field(cfg.user, key)
+}
+
+priv fn session_hint(raw: str, cwd: str, home: str) -> str {
+    if raw.contains("/") || raw.ends_with(".jsonl") { return absolute_path(cwd, raw, home) }
+    raw.clone()
+}
+
+priv fn session_paths(mut opts: piwire.Options, cfg: Settings) needs { std.sys.Env } {
+    if opts.no_session {
+        // A disk selector must not accidentally turn an ephemeral session into
+        // a writer. An explicit --session-id still names the in-memory session.
+        opts.session_dir = ""
+        opts.session = ""
+        opts.continue_recent = false
+        opts.resume = false
+        return
+    }
+    opts.session = session_hint(opts.session, opts.cwd, cfg.home)
+    opts.fork_session = session_hint(opts.fork_session, opts.cwd, cfg.home)
+    if opts.session_dir.is_empty() { opts.session_dir = environment("PI_CODING_AGENT_SESSION_DIR") }
+    if opts.session_dir.is_empty() { opts.session_dir = setting(cfg, "sessionDir") }
+    if !opts.session_dir.is_empty() {
+        opts.session_dir = absolute_path(opts.cwd, opts.session_dir, cfg.home)
+        return
+    }
+    let cwd = opts.cwd.replace("\\", "/")
+    let slug = (cwd.strip_prefix("/") ?? cwd.clone()).replace("/", "-").replace(":", "-")
+    opts.session_dir = std.path.join(opts.agent_dir, "sessions/--$slug--")
+}
+
+// trust.json is read-only here. A specific decision wins over an ancestor's;
+// null inherits. Treat a malformed trust store as an error, not as consent.
+priv fn project_trust(cwd: str, agent_dir: str, user: std.json.Value, override_trust: Option<bool>) -> (bool, str) needs { std.sys.Fs } fails { UsageError } {
+    if override_trust is .Some(approve) { return (approve, "") }
+    let trust = config_file(agent_dir, "trust.json")?
+    if trust is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !values.get(i).is_bool() && !values.get(i).is_null() {
+                fail UsageError { message: "Invalid trust.json: expected true, false or null for each directory" }
+            }
+        }
+    }
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        if trust.get_view(dir) is .Some(decision) && decision.as_bool() is .Some(approved) {
+            return (approved, dir)
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = parent
+    }
+    (string_field(user, "defaultProjectTrust") == "always", "")
+}
+
+// Inherit instructions within the approved tree, not from arbitrary ancestors
+// such as a shared parent of a checkout. A plain --approve includes the repo.
+priv fn context_dirs(cwd: str, approved_root: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        if dir != cwd && (dir == home || dir == "/") { break }
+        dirs.push(dir.clone())
+        if dir == approved_root || dir == home || (std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false) {
+            dirs.reverse()
+            return dirs
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = parent
+    }
+    [cwd.clone()]
+}
+
+priv fn setting_number(doc: std.json.Value, key: str, fallback: u64) -> u64 fails { UsageError } {
+    let .Some(item) = doc.get_view(key) else { return fallback }
+    let value = item.as_u64() ?? std.u64.MAX
+    if value > 2147483647 { fail UsageError { message: "Invalid $key in settings.json: expected a non-negative integer" } }
+    value
+}
+
+priv fn apply_settings(mut opts: piwire.Options, doc: std.json.Value) fails { UsageError } {
+    if string_field(doc, "tuiMode") is "regular" | "fullscreen" { opts.tui_mode = string_field(doc, "tuiMode") }
+    if doc.get_view("showHardwareCursor") is .Some(cursor) {
+        opts.hardware_cursor = cursor.as_bool() ?? opts.hardware_cursor
+    }
+    if doc.get_view("hideThinkingBlock") is .Some(hide) {
+        opts.hide_thinking = hide.as_bool() ?? opts.hide_thinking
+    }
+    if doc.get_view("editorPaddingX") is .Some(padding) {
+        opts.editor_padding = std.num.min(3, padding.as_u64() ?? opts.editor_padding)
+    }
+    if doc.get_view("outputPad") is .Some(padding) {
+        opts.output_padding = if padding.as_u64() == .Some(0) { 0 } else { 1 }
+    }
+    if doc.get_view("quietStartup") is .Some(value) {
+        opts.quiet_startup = if value.as_bool() == .Some(true) { "all" }
+            else if (value.as_str() ?? "") == "header" { "details" } else { "none" }
+    }
+    if doc.get_view("terminal") is .Some(term) && term.get_view("trueColor") is .Some(value) {
+        if value.as_bool() is .Some(enabled) { opts.true_color = .Some(enabled) }
+    }
+    opts.timeout_ms = setting_number(doc, "httpIdleTimeoutMs", opts.timeout_ms)?
+    if doc.get_view("retry") is .Some(retry) {
+        opts.retries = setting_number(retry, "maxRetries", opts.retries)?
+        if retry.get_view("provider") is .Some(provider) {
+            opts.timeout_ms = setting_number(provider, "timeoutMs", opts.timeout_ms)?
+            opts.retries = setting_number(provider, "maxRetries", opts.retries)?
+        }
+        if retry.get_view("enabled") is .Some(enabled) && enabled.as_bool() == .Some(false) { opts.retries = 0 }
+    }
+}
+
+priv fn settings(mut opts: piwire.Options, flags: Flags) -> Settings needs { std.sys.Env, std.sys.Fs } fails { UsageError } {
+    let home = canonical_dir(environment("HOME"))
+    if opts.agent_dir.is_empty() { opts.agent_dir = environment("PI_CODING_AGENT_DIR") }
+    if opts.agent_dir.is_empty() {
+        if home.is_empty() { fail UsageError { message: "Set HOME or pass --agent-dir DIR" } }
+        opts.agent_dir = std.path.join(home, ".pi-blood/agent")
+    }
+    opts.agent_dir = absolute_path(opts.cwd, opts.agent_dir, home)
+    let legacy = std.path.join(home, ".pi")
+    if !home.is_empty() && (within(opts.agent_dir, legacy) || within(canonical_dir(opts.agent_dir), legacy)) {
+        fail UsageError { message: "Use a separate --agent-dir for pi-blood, outside Pi's home directory" }
+    }
+    let cfg = Settings { home: home.clone(), user: config_file(opts.agent_dir, "settings.json")? }
+    let real_cwd = canonical_dir(opts.cwd)
+    let trust = project_trust(real_cwd, opts.agent_dir, cfg.user, flags.trust)?
+    opts.trusted = trust.0
+    if opts.trusted && (home.is_empty() || !within(real_cwd, legacy)) {
+        cfg.ancestors = context_dirs(real_cwd, trust.1, home)
+        if real_cwd != home {
+            let dir = std.path.join(real_cwd, ".pi")
+            if (try std.sys.Fs.stat(dir)) is .Ok(stat) && stat.kind is .Dir {
+                cfg.project_dir = dir.clone()
+                cfg.project = config_file(dir, "settings.json")?
+            }
+        }
+    }
+    session_paths(mut opts, cfg)
+    opts.hardware_cursor = environment("PI_HARDWARE_CURSOR") == "1"
+    apply_settings(mut opts, cfg.user)?
+    apply_settings(mut opts, cfg.project)?
+    if !flags.tui_mode.is_empty() { opts.tui_mode = flags.tui_mode.clone() }
+    let theme = if flags.theme.is_empty() { setting(cfg, "theme") } else { flags.theme.clone() }
+    if !theme.is_empty() {
+        if !(theme is "light" | "dark") { fail UsageError { message: "Invalid theme in settings.json: expected light or dark" } }
+        opts.theme = theme
+    }
+    opts.max_turns = flags.max_turns ?? opts.max_turns
+    opts.max_tokens = flags.max_tokens ?? opts.max_tokens
+    opts.timeout_ms = flags.timeout_ms ?? opts.timeout_ms
+    opts.retries = flags.retries ?? opts.retries
+    let offline = std.text.ascii_lower_str(environment("PI_OFFLINE").trim())
+    opts.offline = opts.offline || (offline is "1" | "true" | "yes")
+    if !opts.fixture.is_empty() { opts.fixture = absolute_path(opts.cwd, opts.fixture, home) }
+    for path in mut opts.extensions {
+        if !path.starts_with("builtin:") { path = absolute_path(opts.cwd, path, home) }
+    }
+    opts.tools = selected_tools(flags, cfg)?
+    extra_policy(mut opts, flags, cfg)?
+    cfg
+}

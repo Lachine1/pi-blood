@@ -1,0 +1,128 @@
+// Native counterparts of the model, agent and tool messages in Pi v1.12.0.
+// JSON fragments at this boundary are complete UTF-8 documents, never stringified twice.
+namespace piwire
+
+@derive(Copy, Eq, Show)
+pub enum Role { User, Assistant, ToolResult, System, Other }
+
+pub fn role(message: str) -> Role {
+    match field(message, "role") {
+        "user" => .User
+        "assistant" => .Assistant
+        "toolResult" => .ToolResult
+        "system" => .System
+        _ => .Other
+    }
+}
+
+pub struct Call {
+    pub id: str
+    pub name: str
+    pub args: str = "{}"
+}
+
+pub struct ToolResult {
+    pub text: str = ""
+    pub is_error: bool = false
+    pub details: str = ""
+    pub content: str = ""
+}
+
+pub fn tool_error(text: str) -> ToolResult {
+    ToolResult { text: text.clone(), is_error: true }
+}
+
+pub struct Request {
+    pub provider: str = "openai"
+    pub api: str = "openai-completions"
+    pub model: str = ""
+    pub base_url: str = ""
+    pub api_key: str = ""
+    pub system: str = ""
+    pub messages: Vec<str> = []
+    pub tools: Vec<str> = []
+    pub thinking: str = "off"
+    pub timeout_ms: u64 = 120000
+    pub max_tokens: u64 = 0
+    pub retries: u64 = 2
+}
+
+pub const EMPTY_USAGE: str = r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#
+
+pub struct Answer {
+    pub text: str = ""
+    pub thinking: str = ""
+    pub calls: Vec<Call> = []
+    pub stop: str = "stop"
+    pub usage: str = EMPTY_USAGE
+    pub error: str = ""
+    pub content: str = ""
+}
+
+pub fn failure(reason: str) -> Answer {
+    Answer { stop: "error", error: reason.clone() }
+}
+
+pub fn aborted() -> Answer {
+    Answer { stop: "aborted", error: "Operation aborted" }
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+/// Return the encoded JSON value, or an empty string for absent/malformed input. Null stays "null".
+pub fn raw(doc: str, key: str) -> str {
+    let v = std.json.Value.parse(doc) ?? .Null
+    if v.get_view(key) is .Some(child) { return child.encode() }
+    ""
+}
+
+pub fn field(doc: str, key: str) -> str {
+    let value = std.json.Value.parse(doc) ?? .Null
+    if value.get_view(key) is .Some(child) { return child.as_str() ?? "" }
+    ""
+}
+
+pub fn flag(doc: str, key: str) -> bool {
+    raw(doc, key) == "true"
+}
+
+pub fn array(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
+
+pub fn vector(doc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(doc) ?? .Null
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) { out.push(item.encode()) }
+        }
+    }
+    out
+}
+
+pub fn call_json(call: Call) -> str {
+    "{\"type\":\"toolCall\",\"id\":${quote(call.id)},\"name\":${quote(call.name)},\"arguments\":${call.args}}"
+}
+
+pub fn text_block(s: str) -> str {
+    "{\"type\":\"text\",\"text\":${quote(s)}}"
+}
+
+/// Text content may be bare (user) or a block array. Ignore non-text rather than stringifying it.
+pub fn text(message: str) -> str {
+    let doc = std.json.Value.parse(message) ?? .Null
+    let content = doc.get("content") ?? .Null
+    if content.as_str() is .Some(s) { return s }
+    let out = ""
+    if content.is_array() {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(item) {
+                let ty = item.get("type") ?? .Null
+                if ty.as_str() == .Some("text") {
+                    let part = item.get("text") ?? .Null
+                    out.push(part.as_str() ?? "")
+                }
+            }
+        }
+    }
+    out
+}

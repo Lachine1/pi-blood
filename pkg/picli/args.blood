@@ -1,0 +1,232 @@
+// Invocation parsing and validation, adapted from Pi's cli/args.ts and main.ts.
+namespace picli
+
+priv struct UsageError { priv message: str }
+
+// Keep overrides separate from the defaults in Options until settings have been
+// read. For instance --thinking off and --retries 0 are both explicit choices.
+priv struct Flags {
+    priv provider: str = ""
+    priv model: str = ""
+    priv api: str = ""
+    priv api_key: str = ""
+    priv base_url: str = ""
+    priv thinking: str = ""
+    priv scope: Vec<str> = []
+    priv search: str = ""
+    priv trust: Option<bool> = .None
+    priv no_tools: bool = false
+    priv no_builtin: bool = false
+    priv tools: Option<Vec<str>> = .None
+    priv excluded: Vec<str> = []
+    priv skills: Vec<str> = []
+    priv templates: Vec<str> = []
+    priv append: Vec<str> = []
+    priv files: Vec<str> = []
+    priv messages: Vec<str> = []
+    priv tui_mode: str = ""
+    priv theme: str = ""
+    priv max_turns: Option<u64> = .None
+    priv timeout_ms: Option<u64> = .None
+    priv max_tokens: Option<u64> = .None
+    priv retries: Option<u64> = .None
+}
+
+/// Resolve an argv without the executable. Never consumes stdin, starts a
+/// process, creates directories, or includes credentials in a diagnostic.
+pub fn parse(args: Vec<str>, cwd: str) -> piwire.Options needs { std.sys.Env, std.sys.Fs } {
+    invocation(args, cwd) catch {
+        UsageError { message } => piwire.Options { error: message, cwd: cwd.clone() }
+    }
+}
+
+priv fn invocation(args: Vec<str>, cwd: str) -> piwire.Options needs { std.sys.Env, std.sys.Fs } fails { UsageError } {
+    let opts = piwire.Options { cwd: std.path.normalize(cwd) }
+    let flags = Flags {}
+    arguments(args, mut opts, mut flags)?
+    if opts.action == "help" || opts.action == "version" { return opts }
+    validate(opts, flags)?
+    let cfg = settings(mut opts, flags)?
+    resolve_model(mut opts, flags, cfg)?
+    if opts.action == "list-models" { return opts }
+    resources(mut opts, flags, cfg)?
+    opts
+}
+
+priv fn comma_list(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in input.split(",") {
+        let name = item.trim()
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+priv fn thinking_level(level: str) -> bool {
+    level is "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+}
+
+priv fn session_id_valid(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if std.text.is_ascii_alnum(b) { continue }
+        if i == 0 || i + 1 == id.len() || !(b is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn validate(opts: piwire.Options, flags: Flags) fails { UsageError } {
+    if !flags.provider.is_empty() && flags.model.is_empty() && opts.action != "list-models" {
+        fail UsageError { message: "--provider requires --model (for example: --provider openai --model gpt-4o-mini)" }
+    }
+    if opts.mode == "rpc" && !flags.files.is_empty() {
+        fail UsageError { message: "@file arguments are not supported in RPC mode" }
+    }
+    let selector = !opts.session.is_empty() || opts.continue_recent || opts.resume
+    if !opts.fork_session.is_empty() && (selector || opts.no_session) {
+        fail UsageError { message: "--fork cannot be combined with --session, --continue, --resume or --no-session" }
+    }
+    if !opts.session_id.is_empty() && selector {
+        fail UsageError { message: "--session-id cannot be combined with --session, --continue or --resume" }
+    }
+}
+
+priv fn arguments(args: Vec<str>, mut opts: piwire.Options, mut flags: Flags) fails { UsageError } {
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !positional && arg == "--" {
+            positional = true
+            continue
+        }
+        if arg.starts_with("@") {
+            if arg.len() == 1 { fail UsageError { message: "@ requires a file path" } }
+            flags.files.push(arg[1..].clone())
+            continue
+        }
+        if positional || !arg.starts_with("-") {
+            flags.messages.push(arg.clone())
+            continue
+        }
+        let split = arg.find("=") ?? arg.len()
+        let flag: view str = arg[..split]
+        let inline = split < arg.len()
+        if switch_flag(flag, mut opts, mut flags) {
+            if inline { fail UsageError { message: "$flag does not take a value" } }
+            // Pi accepts a prompt beginning with YAML frontmatter after -p.
+            if (flag is "-p" | "--print") && i < args.len() && args[i].starts_with("---") {
+                flags.messages.push(args[i].clone())
+                i += 1
+            }
+            continue
+        }
+        if flag == "--list-models" {
+            if opts.action.is_empty() { opts.action = "list-models" }
+            if inline {
+                flags.search = arg[split + 1..].clone()
+            } else if i < args.len() && !args[i].starts_with("-") && !args[i].starts_with("@") {
+                flags.search = args[i].clone()
+                i += 1
+            }
+            continue
+        }
+        let value = if inline { arg[split + 1..].clone() } else { args.get(i) ?? "" }
+        if !inline {
+            i += 1
+            let minus_tool = (flag is "-t" | "--tools") && !value.starts_with("--")
+            if value.starts_with("-") && !minus_tool && !value.starts_with("---") { value = "" }
+        }
+        value_flag(flag, value, mut opts, mut flags)?
+    }
+}
+
+priv fn switch_flag(flag: str, mut opts: piwire.Options, mut flags: Flags) -> bool {
+    match flag {
+        "--version" | "-v" => opts.action = "version"
+        "--help" | "-h" => { if opts.action != "version" { opts.action = "help" } }
+        "--print" | "-p" => opts.print = true
+        "--continue" | "-c" => opts.continue_recent = true
+        "--resume" | "-r" => opts.resume = true
+        "--no-session" => opts.no_session = true
+        "--offline" => opts.offline = true
+        "--approve" | "-a" => flags.trust = .Some(true)
+        "--no-approve" | "-na" => flags.trust = .Some(false)
+        "--no-tools" | "-nt" => flags.no_tools = true
+        "--no-builtin-tools" | "-nbt" => flags.no_builtin = true
+        "--no-mcp" => opts.no_mcp = true
+        "--no-extensions" | "-ne" => opts.no_extensions = true
+        "--no-skills" | "-ns" => opts.no_skills = true
+        "--no-prompt-templates" | "-np" => opts.no_templates = true
+        "--no-context-files" | "-nc" => opts.no_context = true
+        "--no-themes" => ()
+        "--verbose" => opts.verbose = true
+        _ => return false
+    }
+    true
+}
+
+priv fn number(flag: str, value: str) -> u64 fails { UsageError } {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n > 2147483647 || (n == 0 && flag != "--retries") {
+        let kind = if flag == "--retries" { "non-negative" } else { "positive" }
+        fail UsageError { message: "$flag requires a $kind integer up to 2147483647" }
+    }
+    n
+}
+
+priv fn value_flag(flag: str, value: str, mut opts: piwire.Options, mut flags: Flags) fails { UsageError } {
+    match flag {
+        "--mode" => {
+            if !(value is "text" | "json" | "rpc") { fail UsageError { message: "--mode requires text, json, or rpc" } }
+            opts.mode = value.clone()
+        }
+        "--tui-mode" => {
+            if !(value is "regular" | "fullscreen") { fail UsageError { message: "Invalid TUI mode: --tui-mode requires regular or fullscreen" } }
+            flags.tui_mode = value.clone()
+        }
+        "--use-theme" => {
+            if !(value is "light" | "dark") { fail UsageError { message: "--use-theme requires light or dark" } }
+            flags.theme = value.clone()
+        }
+        "--thinking" => {
+            if !thinking_level(value) { fail UsageError { message: "--thinking requires off, minimal, low, medium, high, xhigh or max" } }
+            flags.thinking = value.clone()
+        }
+        "--session-id" => {
+            if !session_id_valid(value) {
+                fail UsageError { message: "--session-id must start and end with a letter or digit and contain only ASCII letters, digits, '-', '_' or '.'" }
+            }
+            opts.session_id = value.clone()
+        }
+        "--session" => opts.session = value.clone()
+        "--fork" => opts.fork_session = value.clone()
+        "--session-dir" => opts.session_dir = value.clone()
+        "--agent-dir" => opts.agent_dir = value.clone()
+        "--name" | "-n" => opts.name = value.trim()
+        "--provider" => flags.provider = value.trim()
+        "--model" => flags.model = value.trim()
+        "--models" => flags.scope = comma_list(value)
+        "--api" => flags.api = value.trim()
+        "--api-key" => flags.api_key = value.clone()
+        "--base-url" => flags.base_url = value.trim()
+        "--fixture" => opts.fixture = value.clone()
+        "--tools" | "-t" => flags.tools = .Some(comma_list(value))
+        "--exclude-tools" | "-xt" => flags.excluded = comma_list(value)
+        "--extension" | "-e" => opts.extensions.push(value.clone())
+        "--skill" => flags.skills.push(value.clone())
+        "--prompt-template" => flags.templates.push(value.clone())
+        "--system-prompt" => opts.system = value.clone()
+        "--append-system-prompt" => flags.append.push(value.clone())
+        "--max-turns" => flags.max_turns = .Some(number(flag, value)?)
+        "--max-tokens" => flags.max_tokens = .Some(number(flag, value)?)
+        "--timeout-ms" => flags.timeout_ms = .Some(number(flag, value)?)
+        "--retries" => flags.retries = .Some(number(flag, value)?)
+        "--theme" => fail UsageError { message: "--theme files are not supported. Use --use-theme light or dark." }
+        "--export" => fail UsageError { message: "$flag is not supported by this build" }
+        _ => fail UsageError { message: "Unknown option: ${std.text.escape_term_hazards(flag)}. See --help." }
+    }
+    if value.trim().is_empty() { fail UsageError { message: "$flag requires a non-empty value" } }
+}

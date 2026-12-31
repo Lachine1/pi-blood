@@ -1,0 +1,61 @@
+namespace piui
+
+test "user Bash is never steering or follow-up, even when busy" {
+    for start in [r#"{"type":"agent_start"}"#, r#"{"type":"compaction_start"}"#] {
+        let s = init("/work", "offline", "fullscreen")
+        observe(mut s, start)
+        assert feed(mut s, "!!echo local\r") == ["submit:!!echo local"]
+        assert feed(mut s, "  !!private\x1b[13;3u") == ["submit:!!private"]
+        assert feed(mut s, "!echo normal\r") == ["submit:!echo normal"]
+        assert s.queue.is_empty()
+    }
+}
+
+test "one input read owns new queued messages until the host receives them" {
+    let s = init("/work", "offline", "regular")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    assert feed(mut s, "later\r\x1b[27u") == ["abort"]
+    assert s.editor.doc.text == "later" && s.queue.is_empty()
+    assert feed(mut s, "\x1b[27u\r").is_empty()
+    observe(mut s, r#"{"type":"agent_settled","aborted":true}"#)
+    assert feed(mut s, "\r") == ["submit:later"]
+}
+
+test "Escape merges acknowledged and new queue items by lane without replaying consumed text" {
+    let s = init("/work", "offline", "fullscreen")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    observe(mut s, r#"{"type":"queue_update","steering":["sent"],"followUp":[]}"#)
+    observe(mut s, r#"{"type":"queue_update","steering":["old"],"followUp":["next"]}"#)
+    let actions = feed(mut s, "more\x1b\rnew 猫\rtyped\x1b[27u")
+    assert actions == ["abort"] && s.queue.is_empty()
+    assert s.editor.doc.text == "old\n\nnew 猫\n\nnext\n\nmore\n\ntyped"
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    assert feed(mut s, "\r") == ["submit:old\n\nnew 猫\n\nnext\n\nmore\n\ntyped"]
+}
+
+test "unsent local Bash cannot join the restored model prompt" {
+    let s = init("/work", "offline", "fullscreen")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    observe(mut s, r#"{"type":"queue_update","steering":["to model"],"followUp":[]}"#)
+    assert feed(mut s, "!!private\x1b[27u") == ["abort"]
+    assert s.editor.doc.text == "to model"
+    assert feed(mut s, "\x1f").is_empty()
+    assert s.editor.doc.text == "!!private"
+}
+
+test "user Bash deltas are append-only and the completed card supersedes the live one" {
+    let s = init("/work", "offline", "fullscreen")
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    observe(mut s, r#"{"type":"message_start","message":{"role":"bashExecution","command":"echo status"}}"#)
+    observe(mut s, r#"{"type":"bash_execution_update","delta":"tick"}"#)
+    observe(mut s, r#"{"type":"bash_execution_update","delta":"tick"}"#)
+    assert draw(mut s, 80, 32).contains("ticktick")
+    observe(mut s, r#"{"type":"message_end","message":{"role":"bashExecution","command":"echo status","output":"final","truncated":true,"fullOutputPath":"/safe/\u001b]52;hidden\u0007out"}}"#)
+    observe(mut s, r#"{"type":"agent_end"}"#)
+    observe(mut s, r#"{"type":"bash_execution_update","delta":"too-late"}"#)
+    assert s.transcript.len() == 2 && s.transcript[1].state == "ok"
+    assert s.transcript[1].text.contains("final") && s.transcript[1].text.contains("Full output: /safe/out")
+    assert !s.transcript[1].text.contains("tick") && !s.transcript[1].text.contains("too-late")
+    observe(mut s, r#"{"type":"message_end","message":{"role":"bashExecution","command":"replay","output":"partial","truncated":true,"fullOutputError":"no space"}}"#)
+    assert s.transcript.len() == 3 && s.transcript[2].text.contains("no space")
+}

@@ -1,0 +1,107 @@
+// packages/agent/src/agent-loop.ts: separate preflight, live completion and transcript order.
+namespace piagent
+
+priv fn definition(a: Agent, name: str) -> str {
+    for tool in a.tools { if piwire.field(tool, "name") == name { return tool.clone() } }
+    ""
+}
+
+priv fn identity(c: piwire.Call) -> str {
+    "\"toolCallId\":${piwire.quote(c.id)},\"toolName\":${piwire.quote(c.name)}"
+}
+
+priv fn blocked_reason(a: Agent, i: u64, invalid: bool, truncated: bool) -> str {
+    let c = a.calls[i]
+    if truncated {
+        return "Tool call \"${c.name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+    }
+    if invalid || c.id.is_empty() || c.name.is_empty() { return "Invalid tool call or malformed arguments" }
+    for j in 0..i {
+        if a.calls[j].id == c.id { return "Duplicate tool call ID" }
+    }
+    let schema = definition(a, c.name)
+    if schema.is_empty() { return "Tool ${c.name} not found" }
+    let params = piwire.raw(schema, "parameters")
+    let args = std.json.Value.parse(c.args) ?? .Null
+    // edit also accepts legacy oldText/newText; its native adapter validates the complete union.
+    for encoded in piwire.vector(piwire.raw(params, "required")) {
+        let v = std.json.Value.parse(encoded) ?? .Null
+        let name = v.as_str() ?? ""
+        if c.name == "edit" && name != "path" { continue }
+        if args.get_view(name).is_none() { return "Validation failed for tool ${c.name}: missing required property $name" }
+    }
+    ""
+}
+
+pub fn can_run(a: Agent, i: u64) -> bool {
+    a.phase == .Tools && i < a.calls.len() && a.started[i] && a.results[i].is_empty() && a.blocked[i].is_empty() && !a.aborted
+}
+
+priv fn finish_one(mut a: Agent, i: u64, result: piwire.ToolResult, ms: u64, now: u64) {
+    let key = identity(a.calls[i])
+    let content = if result.content.is_empty() { "[${piwire.text_block(result.text)}]" } else { result.content.clone() }
+    let details = if result.details.is_empty() { "" } else { ",\"details\":${result.details}" }
+    let data = "\"content\":$content$details"
+    let meta = "\"isError\":${result.is_error}"
+    if a.blocked[i].is_empty() && !a.aborted { meta.push(",\"durationMs\":$ms") }
+    let structured = if a.calls[i].name == "read" && !result.is_error && result.content.is_empty() { ",\"structuredContent\":${piwire.quote(result.text)}" } else { "" }
+    event(mut a, "{\"type\":\"tool_execution_end\",$key,\"result\":{$data$structured},$meta}")
+    let message = "{\"role\":\"toolResult\",$key,$data,$meta,\"timestamp\":$now}"
+    a.results[i] = message.clone()
+    if a.sequential {
+        commit(mut a, message, false)
+        a.committed += 1
+    }
+}
+
+priv fn open_calls(mut a: Agent, now: u64) {
+    for i in a.committed..a.calls.len() {
+        if a.started[i] { continue }
+        a.started[i] = true
+        let key = identity(a.calls[i])
+        let args = a.calls[i].args.clone()
+        event(mut a, "{\"type\":\"tool_execution_start\",$key,\"args\":$args}")
+        if a.aborted || !a.blocked[i].is_empty() {
+            let why = if a.aborted { "Operation aborted" } else { a.blocked[i].clone() }
+            finish_one(mut a, i, piwire.tool_error(why), 0, now)
+        } else if a.sequential { return }
+    }
+}
+
+priv fn preflight(mut a: Agent, invalid: Vec<bool>, truncated: bool, now: u64) {
+    a.sequential = truncated
+    a.blocked.clear()
+    for i in 0..a.calls.len() {
+        let why = blocked_reason(a, i, invalid[i], truncated)
+        let schema = definition(a, a.calls[i].name)
+        if piwire.field(schema, "executionMode") == "sequential" { a.sequential = true }
+        a.blocked.push(why)
+        a.started.push(false)
+        a.results.push("")
+    }
+    open_calls(mut a, now)
+}
+
+pub fn tool_update(mut a: Agent, index: u64, text: str) {
+    if !can_run(a, index) { return }
+    let key = identity(a.calls[index])
+    let partial = "{\"content\":[${piwire.text_block(text)}]}"
+    let args = a.calls[index].args.clone()
+    event(mut a, "{\"type\":\"tool_execution_update\",$key,\"args\":$args,\"partialResult\":$partial}")
+}
+
+pub fn tool_done(mut a: Agent, index: u64, value: piwire.ToolResult, duration_ms: u64, now: u64) {
+    if a.phase != .Tools || index >= a.calls.len() || !a.started[index] || !a.results[index].is_empty() { return }
+    finish_one(mut a, index, value, duration_ms, now)
+    if a.sequential { open_calls(mut a, now) }
+}
+
+pub fn finish_tools(mut a: Agent, now: u64) {
+    if a.phase != .Tools || a.results.contains("") { return }
+    for i in a.committed..a.results.len() {
+        let item = a.results[i].clone()
+        commit(mut a, item, false)
+    }
+    a.committed = a.results.len()
+    advance(mut a, now)
+}

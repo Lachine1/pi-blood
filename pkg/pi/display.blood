@@ -1,0 +1,138 @@
+// The terminal adapter owns environment and filesystem probes. piui only sees
+// display data; no terminal probe is run in print, JSON or RPC mode.
+namespace pi
+
+priv struct Pane {
+    reflows: bool = false
+    exclusive: bool = false
+    warning: str = ""
+}
+
+priv fn use_rgb(opts: piwire.Options) -> bool needs { std.sys.Env } {
+    let force = std.sys.Env.var("PI_TRUE_COLOR") ?? ""
+    if force is "0" | "1" { return force == "1" }
+    if opts.true_color is .Some(enabled) { return enabled }
+    let term = std.text.ascii_lower_str(std.sys.Env.var("TERM") ?? "")
+    let color = std.text.ascii_lower_str(std.sys.Env.var("COLORTERM") ?? "")
+    let hint = (color is "24bit" | "truecolor") || term.ends_with("-direct")
+    if std.sys.Env.var_non_empty("TMUX").is_some() || term.starts_with("tmux") { return hint }
+    if term.starts_with("screen") { return term.ends_with("-direct") }
+    if hint || term.contains("ghostty") || term.starts_with("alacritty") { return true }
+    let program = std.text.ascii_lower_str(std.sys.Env.var("TERM_PROGRAM") ?? "")
+    if program is "wezterm" | "kitty" | "ghostty" | "vscode" | "zed" | "iterm.app" | "alacritty" | "warpterminal" | "rex" { return true }
+    for key in ["WT_SESSION", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "ALACRITTY_WINDOW_ID", "ITERM_SESSION_ID", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID"] {
+        if std.sys.Env.var_non_empty(key).is_some() { return true }
+    }
+    std.text.ascii_lower_str(std.sys.Env.var("TERMINAL_EMULATOR") ?? "") == "jetbrains-jediterm"
+}
+
+priv fn pane_info(data: str, pane: str, pid: u32, tty: str) -> Pane {
+    let fields = data.trim().split("|")
+    if fields.len() != 9 || fields[0] != pane || fields[8] != tty { return Pane {} }
+    // Only a direct pane command with no prior history at (0,0) can rebase
+    // its whole document. A child of an existing shell never qualifies.
+    let owns = fields[1] == "$pid" && fields[2] == "0" && fields[3] == "0" && fields[4] == "0" && fields[5] == "0"
+    let info = Pane { reflows: true, exclusive: owns }
+    if fields[6] == "off" {
+        info.warning = "Warning: tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf and restart tmux."
+    } else if (fields[6] is "on" | "always") && fields[7] == "xterm" {
+        info.warning = "Warning: tmux extended-keys-format is xterm. Pi works best with csi-u. Add `set -g extended-keys-format csi-u` to ~/.tmux.conf and restart tmux."
+    }
+    info
+}
+
+priv fn mux_status(socket: str, pane: str, format: str) -> str needs { std.sys.Process } {
+    // Query only this pane's metadata. No shell, pane text, inherited keys,
+    // user PATH lookup or server startup. Old/unavailable tmux is optional.
+    let cmd = std.sys.command("/usr/bin/tmux")
+    cmd.args = ["-N", "-f", "/dev/null", "-S", socket.clone(), "display-message", "-p", "-t", pane.clone(), format.clone()]
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"])
+    cmd.cwd = "/"
+    std.sys.timeout(mut cmd, 100000000)
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    result.stdout.trim()
+}
+
+// VTE and Windows Terminal reflow the main screen before delivering the
+// window size change. The PTY cursor report is optional and bounded.
+priv fn reflowing_terminal() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("VTE_VERSION").is_some() || std.sys.Env.var_non_empty("WT_SESSION").is_some()
+}
+
+priv fn probe_pane() -> Pane needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(mux) = std.sys.Env.var_non_empty("TMUX") else { return Pane {} }
+    let pane = std.sys.Env.var("TMUX_PANE") ?? ""
+    if !pane.starts_with("%") { return Pane {} }
+    let number: Option<u64> = try std.num.parse_u64(pane[1..])
+    if number.is_none() { return Pane {} }
+    let socket = mux.split(",")
+    if socket.len() != 3 || !std.path.is_abs(socket[0]) { return Pane {} }
+    let format = r#"#{pane_id}|#{pane_pid}|#{alternate_on}|#{cursor_x}|#{cursor_y}|#{history_size}|#{extended-keys}|#{extended-keys-format}|#{pane_tty}"#
+    let reply = mux_status(socket[0], pane, format)
+    // Match the actual slave, not the /dev/stdout symlink's own inode.
+    let tty = std.sys.Fs.read_link("/proc/self/fd/1") ?? ""
+    if !tty.starts_with("/dev/pts/") { return Pane {} }
+    pane_info(reply, pane, std.os.current_pid(), tty)
+}
+
+priv fn home_path(path: str, home: str) -> str {
+    if home.is_empty() || !std.path.is_abs(home) || !std.path.is_abs(path) { return path.clone() }
+    let relative = std.path.relative(home, path)
+    if relative == ".." || relative.starts_with("../") || std.path.is_abs(relative) { return path.clone() }
+    if relative.is_empty() || relative == "." { return "~" }
+    "~/$relative"
+}
+
+// Read a bounded HEAD from an ordinary checkout. Skip links, worktree pointers
+// and detached heads rather than following paths from a project or running git.
+priv fn display_branch(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        let git = std.path.join(dir, ".git")
+        if (try std.sys.Fs.lstat(git)) is .Ok(stat) {
+            if !(stat.kind is .Dir) { return "" }
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(git, "HEAD"), 4096) catch { std.sys.IoError { .. } => return "" }
+            let text = (raw.to_str() ?? "").trim()
+            return text.strip_prefix("ref: refs/heads/") ?? ""
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = parent
+    }
+    ""
+}
+
+priv fn ui_cwd(app: App) -> str {
+    let shown = home_path(app.opts.cwd, app.home)
+    if !app.branch.is_empty() { shown.push(" (${app.branch})") }
+    shown
+}
+
+priv fn ui_startup(mut app: App) {
+    let info = piui.Startup { quiet: app.opts.quiet_startup.clone(), verbose: app.opts.verbose }
+    for path in app.opts.context_paths {
+        let rel = std.path.relative(app.opts.cwd, path)
+        if rel.starts_with("../") || std.path.is_abs(rel) { info.context.push(home_path(path, app.home)) }
+        else { info.context.push(rel) }
+    }
+    for item in app.opts.skills { info.skills.push(piwire.field(item, "name")) }
+    for item in app.opts.templates { info.prompts.push("/${piwire.field(item, "name")}") }
+    if app.loaded_extensions {
+        for file in app.opts.extensions {
+            let label = std.path.file_name(file) ?? file.clone()
+            if label is "index.ts" | "index.js" | "index.mjs" {
+                label = std.path.file_name(std.path.parent(file) ?? "") ?? label.clone()
+            }
+            info.extensions.push(label)
+        }
+    }
+    if !app.opts.trusted {
+        info.warnings.push("This project is not trusted. Project .pi resources are ignored. Use --approve only if you trust this directory.")
+    }
+    if !app.pane.warning.is_empty() { info.warnings.push(app.pane.warning.clone()) }
+    piui.set_startup(mut app.ui, move info)
+    app.dirty = true
+}
