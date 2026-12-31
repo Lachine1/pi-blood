@@ -6,6 +6,8 @@ This is an independent native Linux/WSL port of [Pi v1.12.0](https://github.com/
 
 ## Try it without an API key
 
+Download [the Linux/WSL preview and checksum](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.1). Select `pi-blood-0.1.1-linux-x86_64.tar.gz`, not GitHub’s source-only archive. If you cloned this repo, [build from source](#build-and-verify) instead.
+
 The archive includes source and a Linux x86-64 executable. The prebuilt binary needs glibc 2.36 or newer (or a compatible backport with `GLIBC_ABI_DT_RELR`) and the OpenSSL build of libcurl 7.85 or newer (`libcurl.so.4` with `CURL_OPENSSL_4`). These are ELF requirements, not a test on every distribution. Extract the archive and run these commands from the `pi-blood` directory.
 
 ```sh
@@ -16,6 +18,20 @@ sha256sum --check --quiet SHA256SUMS
 ```
 
 The example prints `The brass key hangs beside the blue door.` Change `examples/read-note/note.txt` and the answer changes. `portfixture/offline` is a scripted test provider. It asks the real `read` tool for `note.txt` and returns that result. It is **not** a local LLM. `--offline` alone does not prevent normal model inference.
+
+## Performance against Pi 1.12.0
+
+The first fullscreen frame appeared in **5.68 ms** with Blood versus **279.31 ms** with upstream Pi on the same WSL2 machine. Idle memory fell from 113.36 to 10.85 MiB. Upstream Pi handled back-to-back keys and window resizes faster.
+
+| Median, 20 paired runs | Pi 1.12.0 | pi-blood 0.1.1 |
+|:--|--:|--:|
+| Launch, read a file and exit (`-p`) | 309.04 ms | 10.68 ms |
+| Enter to reply in the open editor | 87.14 ms | 45.03 ms |
+| Key redraw after a 60 ms pause | 1.82 ms | 0.19 ms |
+| Key redraw immediately after a frame | 0.74 ms | 40.48 ms |
+| Window resize | 2.83 ms | 49.99 ms |
+
+Both programs used the same loopback service and real file. The terminal numbers measure fullscreen output reaching the pseudo-terminal, not display refresh or model speed. [See the raw samples, quartiles, inline results and rerun commands](https://github.com/Lachine1/pi-blood/tree/main/benchmarks).
 
 ## Use a model
 
