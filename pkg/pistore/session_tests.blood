@@ -1,5 +1,24 @@
 namespace pistore
 
+test "the latest title index follows commits, not the selected leaf" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = create("/work", "/logs", "renamed")
+        assert session_name(s) == ""
+        assert append(mut s, r#"{"type":"session_info","name":"title one"}"#).is_empty()
+        let original = s.leaf.clone()
+        assert append(mut s, r#"{"type":"session_info","name":"title two"}"#).is_empty()
+        assert append(mut s, r#"{"type":"message","message":{"role":"user","content":"text"}}"#).is_empty()
+        assert select_leaf(mut s, original).is_empty()
+        assert s.state.name_at == .Some(1) && session_name(s) == "title two"
+        assert append(mut s, r#"{"type":"session_info","name":false}"#) != ""
+        assert session_name(s) == "title two"
+        let manual = Session { entries: s.entries.clone() }
+        assert session_name(manual) == "title two"
+        let other = load(s.path)
+        assert other.error.is_empty() && other.state.name_at == .Some(1) && session_name(other) == "title two"
+    }
+}
+
 priv const QUESTION: str = r#"{"type":"message","message":{"role":"user","content":"hello","timestamp":42}}"#
 priv const ANSWER: str = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"original"}],"provider":"fixture","model":"offline","usage":{"totalTokens":22}}}"#
 

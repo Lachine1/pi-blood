@@ -2,15 +2,19 @@ namespace piui
 
 priv fn positioned(row: u64, column: u64) -> str { "\x1b[${row + 1};${column + 1}H" }
 
+priv fn full_row(mut out: str, i: u64, line: str, invalidate: bool) {
+    let spacer = line.is_empty() || line == " "
+    if invalidate && spacer { return }
+    out.push(positioned(i, 0))
+    if !invalidate { out.push("\x1b[2K") }
+    if !spacer { out.push(line) }
+}
+
 priv fn fullscreen_diff(old: Viewport, next: Frame, invalidate: bool) -> str {
     let out = if invalidate { "\x1b[H\x1b[2J" } else { "" }
     for i in 0..next.rows.len() {
         if invalidate || i >= old.frame.len() || old.frame[i] != next.rows[i] {
-            let spacer = next.rows[i].is_empty() || next.rows[i] == " "
-            if invalidate && spacer { continue }
-            out.push(positioned(i, 0))
-            if !invalidate { out.push("\x1b[2K") }
-            if !spacer { out.push(next.rows[i]) }
+            full_row(mut out, i, next.rows[i], invalidate)
         }
     }
     if !out.is_empty() || old.cursor_row != next.cursor_row || old.cursor_column != next.cursor_column {
@@ -57,6 +61,15 @@ priv fn regular_origin(v: Viewport, cols: u64, height: u64, resized: bool) -> Or
     result
 }
 
+priv fn main_row(mut out: str, line: str, buffer: MainBuffer, width: u64, path: bool) {
+    out.push("\x1b[2K")
+    if line.is_empty() && buffer != .Reflow { return }
+    out.push(line)
+    // In an owned or reflowing pane Pi's text components occupy full rows.
+    // The path is the exception: keep the unused columns erased.
+    if buffer != .Shared && !path { out.push(repeated(" ", sub(width, cells(clean(line))))) }
+}
+
 // Only a verified empty standalone main pane can reprint its entire document
 // on resize. In a shell use relative motion; never clear preceding rows. CRLF
 // commits new output past the bottom to the terminal's own scrollback.
@@ -73,7 +86,6 @@ priv fn regular_diff(old: Viewport, next: Frame, origin: Origin, invalidate: boo
         live = 0
     }
     let total = std.num.max(next.rows.len(), live)
-    let fill = repeated(" ", width)
     for i in 0..total {
         if !invalidate && i < live && i < next.rows.len() && old.frame[i] == next.rows[i] { continue }
         if i == 0 || (!invalidate && i < live) { move_line(mut out, current, i) }
@@ -82,20 +94,9 @@ priv fn regular_diff(old: Viewport, next: Frame, origin: Origin, invalidate: boo
             out.push("\r\n")
         }
         current = i
-        out.push("\x1b[2K")
-        if i < next.rows.len() && (old.buffer == .Reflow || !next.rows[i].is_empty()) {
-            let line = next.rows[i]
-            out.push(line)
-            // Pi's main-screen Text/Markdown/editor components pad content to
-            // width. Only expand dirty lines, not the retained transcript.
-            // Pi's footer path is not a Text component. Leave any unused
-            // columns erased instead of selecting a line of trailing blanks.
-            let path = height >= 6 && i + 2 == next.rows.len()
-            if old.buffer != .Shared && !path {
-                let used = std.num.min(width, cells(clean(line)))
-                out.push(fill[used..])
-            }
-        }
+        if i < next.rows.len() {
+            main_row(mut out, next.rows[i], old.buffer, width, height >= 6 && i + 2 == next.rows.len())
+        } else { out.push("\x1b[2K") }
     }
     if origin.measured && old.measured_y is .Some(y) && sub(y, origin.up) + next.rows.len() < height {
         out.push("\r\x1b[1B\x1b[J\x1b[1A")
@@ -105,6 +106,42 @@ priv fn regular_diff(old: Viewport, next: Frame, origin: Origin, invalidate: boo
         if next.cursor_column > 0 { out.push("\x1b[${next.cursor_column}C") }
     }
     out
+}
+
+// An idle, unwrapped edit cannot change history anchoring, borders or the
+// footer. Retain the physical frame and replace just the cursor row. Model
+// events, notices, scrolling and theme changes invalidate this permission;
+// menus, wrapping, resize and transitions to/from Bash use the full layout.
+priv fn edit_diff(mut s: Screen, width: u64) -> Option<str> {
+    let .Some(shell) = s.viewport.edit_line else { return .None }
+    if !s.editor.menu.is_empty() || s.viewport.measuring || s.viewport.measured_y.is_some() { return .None }
+    let doc: view Document = s.editor.doc
+    let pad = margin(width, s.layout.editor_padding)
+    // Byte length is a cheap upper bound; longer Unicode drafts still go
+    // through the general grapheme-aware wrapper, never cut by byte count.
+    if doc.text.len() > wrap_width(width, pad) || doc.text.contains("\n") || shell_border(doc) != shell { return .None }
+    let row = Row { start: 0, end: doc.text.len(), width: cells(doc.text) }
+    let x = caret(doc, row, width, pad)
+    let y = s.viewport.cursor_row
+    let line = compose_line(s, row, true, width, pad)
+    let dirty = s.viewport.frame[y] != line
+    if !dirty && s.viewport.cursor_column == x { return .Some("") }
+    let out = "\x1b[?2026h"
+    if s.fullscreen {
+        if dirty { full_row(mut out, y, line, false) }
+        out.push(positioned(y, x))
+    } else {
+        if dirty {
+            move_line(mut out, y, y)
+            main_row(mut out, line, s.viewport.buffer, width, false)
+        }
+        move_line(mut out, y, y)
+        if x > 0 { out.push("\x1b[${x}C") }
+    }
+    if dirty { s.viewport.frame[y] = line }
+    s.viewport.cursor_column = x
+    out.push("\x1b[?2026l")
+    .Some(out)
 }
 
 /// Return the minimum dirty rows for the selected presentation. Physical cursor
@@ -121,6 +158,7 @@ pub fn draw(mut s: Screen, width: u64, height: u64) -> str {
         replace_colors(mut s, move colors)
         s.report.changed = false
     }
+    if !invalidate && edit_diff(mut s, cols) is .Some(result) { return result }
     let input = dock(mut s, cols, rows)
     let room = sub(rows, input.rows.len())
     let resized = invalidate && !initial

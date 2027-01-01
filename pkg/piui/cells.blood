@@ -4,11 +4,7 @@ namespace piui
 
 priv fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
-priv fn repeated(ch: str, count: u64) -> str {
-    let out = ""
-    for _ in 0..count { out.push(ch) }
-    out
-}
+priv fn repeated(ch: str, count: u64) -> str { std.text.repeat(ch, count) }
 
 priv fn in_table(cp: u32, pairs: [u32]) -> bool {
     let lo: u64 = 0

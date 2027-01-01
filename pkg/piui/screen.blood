@@ -66,6 +66,9 @@ priv struct Viewport {
     width: u64 = 80
     height: u64 = 24
     frame: Vec<str> = []
+    // Some(shell) iff the last draw is a reusable, idle, one-line composer.
+    // The value records which border (prompt or !) surrounds the line.
+    edit_line: Option<bool> = .None
     cursor_row: u64 = 0
     cursor_column: u64 = 0
     editor_top: u64 = 0
@@ -121,6 +124,7 @@ pub fn reset_session(mut s: Screen, cwd: str, model: str) {
 }
 
 priv fn replace_colors(mut s: Screen, move colors: Palette) {
+    s.viewport.edit_line = .None
     s.colors = colors
     for card in mut s.transcript { card.columns = 0 }
 }
@@ -161,6 +165,7 @@ pub fn awaiting_cursor(s: Screen) -> bool { s.viewport.measuring }
 pub fn set_startup(mut s: Screen, move info: Startup) {
     if s.closed { return }
     s.title_dirty = true
+    s.viewport.edit_line = .None
     s.welcome = info
     if !s.transcript.is_empty() && s.transcript[0].kind == "header" { s.transcript[0].columns = 0 }
 }
@@ -168,6 +173,7 @@ pub fn set_startup(mut s: Screen, move info: Startup) {
 // Consecutive visibility toggles replace a single transient status. Keep
 // unrelated notices and real transcript events as independent cards.
 priv fn status_message(mut s: Screen, text: str) {
+    s.viewport.edit_line = .None
     let count = s.transcript.len()
     let card = Card { kind: "status", text: single_line(text) }
     if count > 0 && s.transcript[count - 1].kind == "status" { s.transcript[count - 1] = card }
@@ -176,6 +182,7 @@ priv fn status_message(mut s: Screen, text: str) {
 
 pub fn notice(mut s: Screen, text: str) {
     if !s.closed && !text.is_empty() {
+        s.viewport.edit_line = .None
         s.transcript.push(Card { kind: "notice", text: clean(text) })
     }
 }

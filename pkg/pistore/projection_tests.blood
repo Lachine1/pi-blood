@@ -1,5 +1,29 @@
 namespace pistore
 
+test "settings-only projection agrees across loads, resumed branches and historic assistant choices" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = create("/work", "/logs", "prior-model")
+        assert append(mut s, r#"{"type":"model_change","provider":"one","modelId":"start"}"#) == ""
+        let root = s.leaf.clone()
+        assert append(mut s, r#"{"type":"thinking_level_change","thinkingLevel":"high"}"#) == ""
+        assert append(mut s, r#"{"type":"message","message":{"role":"assistant","content":[],"provider":"two","model":"later"}}"#) == ""
+        let left = s.leaf.clone()
+        assert select_leaf(mut s, root).is_empty()
+        assert append(mut s, r#"{"type":"thinking_level_change","thinkingLevel":"medium"}"#) == ""
+        assert append(mut s, r#"{"type":"message","message":{"role":"user","content":"read this"}}"#) == ""
+        let right = s.leaf.clone()
+        let restored = load(s.path)
+        for id in [root, left, right, ""] {
+            assert select_leaf(mut restored, id).is_empty()
+            let shortcuts = settings(restored)
+            let actual = project(restored, "")
+            assert shortcuts.error.is_empty() && shortcuts.messages.is_empty()
+            assert shortcuts.provider == actual.provider && shortcuts.model == actual.model
+            assert shortcuts.thinking == actual.thinking
+        }
+    }
+}
+
 test "pistore projection: resolve a leaf, not all prior records; edits and settings are branch-local" {
     let s = Session {
         leaf: "b",

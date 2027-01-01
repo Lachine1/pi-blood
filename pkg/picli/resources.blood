@@ -76,9 +76,20 @@ priv struct Discovery {
     priv visible: Vec<str> = []
 }
 
+// Discovery needs only the YAML header. file_text still validates UTF-8,
+// file type, size and symlink policy for the *whole* document. Do not copy
+// or normalize a potentially large body until the skill is actually used.
+priv fn skill_header(raw: str) -> Markdown {
+    if !raw.starts_with("---\n") && !raw.starts_with("---\r") { return Markdown {} }
+    let end = raw.find_from("\n---", 3) ?? raw.len()
+    end = raw[..end].find_from("\r---", 3) ?? end
+    if end == raw.len() { return Markdown {} }
+    markdown(raw[..end + 4].clone())
+}
+
 priv fn add_markdown(mut items: Discovery, path: str, raw: str) {
     let file = std.path.file_name(path) ?? ""
-    let doc = markdown(raw)
+    let doc = if items.skill { skill_header(raw) } else { markdown(raw) }
     if items.skill {
         if doc.description.trim().is_empty() { return }
         if doc.name.is_empty() { doc.name = std.path.file_name(std.path.parent(path) ?? "") ?? "" }

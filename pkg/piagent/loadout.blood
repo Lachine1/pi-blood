@@ -4,9 +4,11 @@ namespace piagent
 
 priv fn public_schema(tool: str) -> str {
     let fields: Vec<str> = []
+    let schema = std.json.Value.parse(tool) ?? .Null
     for key in ["name", "description", "parameters", "constrainedSampling"] {
-        let value = piwire.raw(tool, key)
-        if !value.is_empty() { fields.push("${piwire.quote(key)}:$value") }
+        if schema.get_view(key) is .Some(value) {
+            fields.push("${piwire.quote(key)}:${value.encode()}")
+        }
     }
     "{${std.text.join(fields, ",")}}"
 }

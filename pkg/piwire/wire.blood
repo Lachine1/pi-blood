@@ -74,14 +74,18 @@ pub fn quote(s: str) -> str { std.json.encode(s) }
 
 /// Return the encoded JSON value, or an empty string for absent/malformed input. Null stays "null".
 pub fn raw(doc: str, key: str) -> str {
+    // Value preserves the original numeric lexemes; Doc.encode normalizes
+    // them, which would change opaque tool arguments and stored records.
     let v = std.json.Value.parse(doc) ?? .Null
     if v.get_view(key) is .Some(child) { return child.encode() }
     ""
 }
 
 pub fn field(doc: str, key: str) -> str {
-    let value = std.json.Value.parse(doc) ?? .Null
-    if value.get_view(key) is .Some(child) { return child.as_str() ?? "" }
+    // Use a flat document for isolated lookups: full validation and last-key
+    // semantics without allocating an owned tree for every nested value.
+    let value = std.json.Doc.parse(doc) catch { std.json.Bad { .. } => return "" }
+    if value.root().get(key) is .Some(child) { return child.as_str() ?? "" }
     ""
 }
 

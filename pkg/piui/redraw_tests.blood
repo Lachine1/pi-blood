@@ -1,0 +1,60 @@
+namespace piui
+
+// An editor-only update must emit the same bytes as rebuilding the entire
+// next frame, including the last column, cursor, styling and main-buffer pad.
+priv fn compare_draw(mut screen: Screen, width: u64, height: u64) {
+    let full = screen.clone()
+    full.viewport.edit_line = .None
+    let expected = draw(mut full, width, height)
+    let rendered = draw(mut screen, width, height)
+    assert rendered == expected && screen.viewport.frame == full.viewport.frame
+    assert screen.viewport.cursor_row == full.viewport.cursor_row
+    assert screen.viewport.cursor_column == full.viewport.cursor_column
+    assert screen.viewport.page_height == full.viewport.page_height
+    assert screen.viewport.first == full.viewport.first && screen.viewport.top == full.viewport.top
+}
+
+test "editor-only repaint matches full projection through wrap, resize, late theme and state changes" {
+    for mode in ["fullscreen", "regular"] {
+        for hardware in [false, true] {
+            for buffer in [MainBuffer.Shared, MainBuffer.Exclusive, MainBuffer.Reflow] {
+                let s = init("/tmp/test", "demo", mode)
+                set_terminal(mut s, false, buffer, Layout { hardware_cursor: hardware, editor_padding: 1 })
+                set_theme(mut s, "system")
+                set_startup(mut s, Startup { directory: "test", skills: ["local"] })
+                compare_draw(mut s, 54, 23)
+                assert s.viewport.edit_line.is_some()
+                for key in ["a", "字", "\x1b[D", "e\u{301}", "\x1b[F", "\x1b[200~a🧪β\x1b[201~", "\x7f", "\x03", " !", "hello", "\x03", "/", "mo", "\x1b", "\x03", "paste"] {
+                    let _ = feed(mut s, key)
+                    compare_draw(mut s, 54, 23)
+                }
+                let _ = feed(mut s, "\x1b]11;#0c0c0c\x07\x1b[?1;2c")
+                compare_draw(mut s, 54, 23)
+                let _ = feed(mut s, "\x1b[200~a\nb\x1b[201~")
+                compare_draw(mut s, 54, 23)
+                assert s.viewport.edit_line.is_none()
+                let _ = feed(mut s, "\x03")
+                compare_draw(mut s, 54, 23)
+                notice(mut s, "Late arrival")
+                compare_draw(mut s, 54, 23)
+                let _ = feed(mut s, "more")
+                compare_draw(mut s, 54, 23)
+                observe(mut s, r#"{"type":"session_info_changed","name":"updated"}"#)
+                compare_draw(mut s, 54, 23)
+                set_theme(mut s, "light")
+                compare_draw(mut s, 54, 23)
+                for key in [" ", "!!!", "\x0f", "\x14", "\x1b[5~", "x", "\x1b[6~"] {
+                    let _ = feed(mut s, key)
+                    compare_draw(mut s, 54, 23)
+                }
+                for width in [1u64, 2, 5, 13, 54] {
+                    compare_draw(mut s, width, 6)
+                    let _ = feed(mut s, "語")
+                    compare_draw(mut s, width, 6)
+                }
+                reset_session(mut s, "/other", "new")
+                compare_draw(mut s, 54, 6)
+            }
+        }
+    }
+}

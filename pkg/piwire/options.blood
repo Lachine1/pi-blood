@@ -50,6 +50,7 @@ pub struct Options {
     pub retries: u64 = 2
     pub fixture: str = ""
     pub models: Vec<str> = []
+    pub model_info: str = ""
     pub scoped: bool = false
     pub explicit_model: bool = false
     pub explicit_thinking: bool = false

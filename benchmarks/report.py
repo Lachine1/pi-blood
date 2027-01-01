@@ -55,7 +55,7 @@ METRICS = {
 }
 
 
-ARCHIVED_PORTS = ("pi-blood 0.1.1 (Pi v1.12.0)", "pi-blood 0.1.2 (Pi v1.12.0)")
+ARCHIVED_PORTS = tuple(f"pi-blood {tag} (Pi v1.12.0)" for tag in ("0.1.1", "0.1.2", "0.1.3"))
 
 
 def checked_runner(version):

@@ -38,7 +38,7 @@ fi
 python3 -B tests/parity.py "$bin"
 python3 -B tests/flow.py "$bin" "${compare[@]}"
 python3 -B tests/control.py "$bin" "${compare[@]}"
-for gate in prompts models adapters compact compact_abort cancel_drain export_session user_bash term interactive terminal_races session_pty terminal_scroll idle; do
+for gate in prompts models adapters transport_lifetime compact compact_abort cancel_drain export_session user_bash term interactive terminal_races session_pty terminal_scroll idle; do
   python3 -B "tests/$gate.py" "$bin"
 done
 if (( extensions )); then

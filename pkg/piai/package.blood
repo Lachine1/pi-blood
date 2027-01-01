@@ -5,7 +5,7 @@ Package {
     test_caps: [.Clock, .Net, .Scheduler]
     deps: [Dep { name: "piwire", caps: [] }]
     ffi: Ffi {
-        symbols: ["piai_curl_open", "piai_curl_step", "piai_curl_close"]
-        common: Link { c_sources: ["curl_host.c"], libs: ["curl"], ld_flags: ["-pthread"] }
+        symbols: ["piai_curl_prepare", "piai_curl_open", "piai_curl_step", "piai_curl_close"]
+        common: Link { c_sources: ["curl_host.c"], libs: ["dl"], ld_flags: ["-pthread"] }
     }
 }

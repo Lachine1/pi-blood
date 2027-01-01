@@ -62,8 +62,10 @@ priv fn stats_line(s: Screen, width: u64) -> str {
     "${tint(prefix, s.colors.dim)}${tint(context, color)}${tint("$gap$right", s.colors.dim)}"
 }
 
+priv fn shell_border(doc: Document) -> bool { doc.text.trim().starts_with("!") }
+
 priv fn border_color(s: Screen) -> view str {
-    if s.editor.doc.text.trim().starts_with("!") { return s.colors.bash }
+    if shell_border(s.editor.doc) { return s.colors.bash }
     match s.thinking {
         "minimal" => s.colors.minimal
         "low" => s.colors.low
@@ -133,6 +135,18 @@ priv fn editor_row(doc: Document, row: Row, focused: bool, width: u64) -> str {
     line
 }
 
+priv fn compose_line(s: Screen, row: Row, current: bool, width: u64, pad: u64) -> str {
+    let text = editor_row(s.editor.doc, row, current && !s.layout.hardware_cursor, width - pad)
+    if text.is_empty() { return if s.fullscreen { "" } else { " " } }
+    if pad == 0 { return text }
+    "${repeated(" ", pad)}$text"
+}
+
+priv fn caret(doc: Document, row: Row, width: u64, pad: u64) -> u64 {
+    let col = if doc.cursor == row.end { row.width } else { cells(doc.text[row.start..doc.cursor]) }
+    std.num.min(pad + col, width - 1)
+}
+
 priv fn margin(width: u64, padding: u64) -> u64 {
     std.num.min(padding, sub(width, 1) / 2)
 }
@@ -152,7 +166,6 @@ priv fn dock(mut s: Screen, width: u64, height: u64) -> Frame {
     let footer: u64 = if height >= 6 { 2 } else if height >= 4 { 1 } else { 0 }
     let free = height - borders - footer
     let pad = margin(width, s.layout.editor_padding)
-    let indent = repeated(" ", pad)
     let layout = wrap(s.editor.doc.text, wrap_width(width, pad))
     let current = row_at(layout, s.editor.doc.cursor)
     let maximum = std.num.max(5, height * 3 / 10)
@@ -175,19 +188,15 @@ priv fn dock(mut s: Screen, width: u64, height: u64) -> Frame {
     for i in first..first + visible {
         if i == current {
             frame.cursor_row = frame.rows.len()
-            let col = cells(s.editor.doc.text[layout[i].start..s.editor.doc.cursor])
-            frame.cursor_column = std.num.min(pad + col, width - 1)
+            frame.cursor_column = caret(s.editor.doc, layout[i], width, pad)
         }
-        let inverse = i == current && !s.layout.hardware_cursor
-        let text = editor_row(s.editor.doc, layout[i], inverse, width - pad)
-        if s.fullscreen && text.is_empty() { frame.rows.push("") }
-        else if text.is_empty() { frame.rows.push(" ") }
-        else { frame.rows.push("$indent$text") }
+        frame.rows.push(compose_line(s, layout[i], i == current, width, pad))
     }
     if borders > 0 { frame.rows.push(border(s, width, layout.len() - first - visible, false)) }
     let start = frame.rows.len()
     menu_rows(mut frame.rows, s.editor, width - 2 * pad, shown, s.colors)
-    if pad > 0 {
+    if pad > 0 && start < frame.rows.len() {
+        let indent = repeated(" ", pad)
         for i in start..frame.rows.len() { frame.rows[i] = "$indent${frame.rows[i]}" }
     }
     if footer == 2 {
@@ -195,5 +204,8 @@ priv fn dock(mut s: Screen, width: u64, height: u64) -> Frame {
         frame.rows.push(tint(ellipsis(path, width), s.colors.dim))
     }
     if footer > 0 { frame.rows.push(stats_line(s, width)) }
+    s.viewport.edit_line = if layout.len() == 1 && !s.busy && s.queue.is_empty() && s.editor.menu.is_empty() {
+        .Some(shell_border(s.editor.doc))
+    } else { .None }
     frame
 }

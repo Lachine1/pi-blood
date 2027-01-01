@@ -273,7 +273,8 @@ priv fn write_messages(mut w: std.json.Writer, req: piwire.Request, thinking: bo
         if !msg.is_object() { return false }
         let role = string_field(msg, "role")
         if role == "system" { continue }
-        let content = msg.get("content") ?? .Null
+        let empty = std.json.Value.Null
+        let content = msg.get_view("content") ?? empty
         if role == "toolResult" {
             tool_result(mut w, mut h, string_field(msg, "toolCallId"), content)
         } else if role == "user" || role == "assistant" {

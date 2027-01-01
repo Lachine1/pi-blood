@@ -16,10 +16,15 @@ priv struct Meta {
 }
 
 pub shareable extern service Curl {
+    priv fn prepare() = "piai_curl_prepare"
     priv fn open(url: [u8], headers: [u8], body: [u8], timeout_ms: u64) -> Option<Transfer> = "piai_curl_open"
     priv fn step(t: Transfer, mut out: [u8], mut meta: Meta) -> i32 = "piai_curl_step"
     priv fn close(t: Transfer) = "piai_curl_close"
 }
+
+/// Resolve the HTTP stack for a configured session without contacting the
+/// provider. A real open still checks initialization and reports failures.
+pub fn prepare_transport() needs { Curl } { Curl.prepare() }
 
 pub struct Header {
     pub name: str

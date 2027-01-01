@@ -105,7 +105,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("out/pi-blood"))
     parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--before", type=Path, help="Optional 1 ms polling build from revision 719a0a2")
+    parser.add_argument("--before", type=Path, help="Optional earlier release or the pre-idle-fix build")
     parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--control-cpu", type=int, required=True)
     parser.add_argument("--seconds", type=float, default=4.0)
@@ -148,9 +148,12 @@ def main():
             version = subprocess.check_output(
                 [exe, "--version"], cwd=project, env=clean, text=True, timeout=8
             ).strip()
-            assert version == (PORT_VERSION if name == "blood" else "pi-blood 0.1.1 (Pi v1.12.0)")
             if name == "before":
+                assert version in ("pi-blood 0.1.1 (Pi v1.12.0)", "pi-blood 0.1.3 (Pi v1.12.0)")
+                data["before_version"] = version
                 data["before_sha256"] = digest(exe)
+            else:
+                assert version == PORT_VERSION
         os.sched_setaffinity(0, {opt.control_cpu})
         try:
             names = list(programs)

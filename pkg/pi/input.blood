@@ -73,12 +73,19 @@ priv fn accept_input(mut app: App, bytes: [u8]) needs { std.sys.Fs, std.sys.Cloc
         }
         return
     }
-    app.fragment.push_bytes(bytes)
-    let at = std.bytes.utf8_rewind_incomplete(app.fragment.view_of(), app.fragment.len())
-    let complete = std.text.from_utf8_lossy(app.fragment.view_of()[..at])
-    let tail = app.fragment.view_of()[at..].to_vec()
-    app.fragment.clear()
-    app.fragment.push_bytes(tail)
+    // Join only if the last read ended inside a UTF-8 scalar. Keep any new
+    // incomplete suffix before dispatch: actions may switch conversations.
+    let complete = if app.fragment.len() == 0 {
+        let at = std.bytes.utf8_rewind_incomplete(bytes, bytes.len())
+        if at < bytes.len() { app.fragment.push_bytes(bytes[at..]) }
+        std.text.from_utf8_lossy(bytes[..at])
+    } else {
+        let joined = std.mem.take(mut app.fragment)
+        joined.push_bytes(bytes)
+        let at = std.bytes.utf8_rewind_incomplete(joined.view_of(), joined.len())
+        if at < joined.len() { app.fragment.push_bytes(joined.view_of()[at..]) }
+        std.text.from_utf8_lossy(joined.view_of()[..at])
+    }
     if !complete.is_empty() { actions(mut app, complete) }
     app.escape_deadline = if app.fragment.len() == 0 && piui.waiting_escape(app.ui) {
         std.sys.Clock.now() + 12000000
@@ -106,12 +113,14 @@ priv fn pump(mut app: App, signals: std.sys.SignalWatcher, block: bool)
     }
     if !reading || app.quit { return }
     if (ready & INPUT_READY) != 0 {
-        let bytes = std.bytes.Bytes.new()
+        let bytes = std.mem.take(mut app.input_bytes)
+        bytes.clear()
         let count = std.sys.Stdio.read_in_max(mut bytes, 65536) catch {
             e => { app.error = "stdin: ${e.kind.message()}"; return }
         }
         if count == 0 { app.eof = true }
         accept_input(mut app, bytes.view_of())
+        app.input_bytes = bytes
     } else if app.escape_deadline != 0 && std.sys.Clock.now() >= app.escape_deadline {
         app.escape_deadline = 0
         actions(mut app, "")

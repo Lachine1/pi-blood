@@ -1,7 +1,7 @@
 // Linux/WSL console and the common run loop for print, JSON, TUI and duplex RPC.
 namespace pi
 
-priv fn version() -> str { "pi-blood 0.1.3 (Pi v1.12.0)" }
+priv fn version() -> str { "pi-blood 0.1.4 (Pi v1.12.0)" }
 
 priv fn report(reason: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("pi-blood: $reason")
@@ -11,15 +11,40 @@ priv fn report(reason: str) -> u8 needs { std.sys.Stdio } {
 priv fn models(opts: piwire.Options) -> str {
     let s = ""
     for m in opts.models {
-        let name = piwire.field(m, "id")
-        let family = piwire.field(m, "provider")
-        let api = piwire.field(m, "api")
+        // The catalog emits these unique fields first. No need to build a
+        // price/limits tree three times for each row in --list-models.
+        let row = std.json.Cursor.new(m)
+        let name = row.str_or("id", "") ?? ""
+        let family = row.str_or("provider", "") ?? ""
+        let api = row.str_or("api", "") ?? ""
         s.push("$family/$name\t$api\n")
     }
     s
 }
 
+// A configured interactive client can prepare libcurl during user input,
+// and print mode can overlap startup with prompt assembly. This never reads
+// credentials or connects. Real requests share the same initialization guard.
 priv fn run(mut app: App, signals: std.sys.SignalWatcher) -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, piai.Curl } {
+    let network = app.opts.api is "openai-completions" | "openai-responses" | "anthropic-messages"
+    let configured = !app.opts.api_key.is_empty() || app.opts.base_url.starts_with("http://")
+    if !network || !configured { return drive(mut app, signals) }
+    // RPC has no human think time: prepare before advertising readiness.
+    if app.opts.mode == "rpc" {
+        piai.prepare_transport()
+        return drive(mut app, signals)
+    }
+    let code: u8 = 0
+    scope {
+        let preparing = fork { piai.prepare_transport() }
+        code = drive(mut app, signals)
+        std.tasks.Task.join_ok(move preparing)
+    }
+    code
+}
+
+priv fn drive(mut app: App, signals: std.sys.SignalWatcher) -> u8
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, piai.Curl } {
     let once = !app.terminal && app.opts.mode != "rpc"
     if app.opts.mode == "json" {

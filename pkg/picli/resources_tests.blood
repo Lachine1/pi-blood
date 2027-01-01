@@ -1,5 +1,24 @@
 namespace picli
 
+test "front matter: large bodies are omitted at discovery, still normalized on expansion" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Fs.make_dir_all("/user/.agents/skills/checks")?
+        let large = std.text.repeat("This body stays local until invoked.\r\n", 5000)
+        std.sys.write_text("/user/.agents/skills/checks/SKILL.md", "\u{feff}---\r\ndescription: >-\r\n  Test\r\n  gently.\r\n---\r\n${large}Tail line")?
+        let opts = parse(["--no-approve"], "/src")
+        assert opts.error.is_empty() && opts.skills.len() == 1
+        assert opts.append_system.contains("Test gently.") && !opts.append_system.contains("This body stays local")
+        let expanded = expand(opts, "/skill:checks")
+        assert expanded.contains("until invoked.\nTail line") && !expanded.contains("\r")
+        for sep in ["\r", "\n", "\r\n"] {
+            std.sys.write_text("/user/.agents/skills/checks/SKILL.md", "---${sep}description: QA${sep}---${sep}body")?
+            let fresh = parse(["--no-approve"], "/src")
+            assert fresh.append_system.contains("<description>QA</description>")
+        }
+    }
+}
+
 test "user .agents skills are independent of project trust and respect discovery switches" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/user")

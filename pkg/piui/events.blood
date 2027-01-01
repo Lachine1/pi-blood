@@ -464,6 +464,7 @@ priv fn model_update(mut s: Screen, event: std.json.Value) {
 /// Consume Pi session events. Unknown events and malformed JSON have no effect.
 pub fn observe(mut s: Screen, event: str) {
     if s.closed { return }
+    s.viewport.edit_line = .None
     let data = std.json.Value.parse(event) ?? .Null
     let kind = field(data, "type")
     match kind {

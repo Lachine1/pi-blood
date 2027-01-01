@@ -135,6 +135,7 @@ priv fn sequence(seq: str) -> Key {
 }
 
 priv fn scroll(mut viewport: Viewport, key: Key) {
+    viewport.edit_line = .None
     let bottom = sub(viewport.content_height, viewport.page_height)
     let top = viewport.top ?? bottom
     let stride = if key is .WheelUp | .WheelDown { 3 } else { viewport.page_height }

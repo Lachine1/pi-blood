@@ -1,5 +1,18 @@
 namespace piwire
 
+test "native JSON lookups still validate the suffix and use the last duplicate field" {
+    let item = r#"{"role":"system","r\u006fle":"user","v":null,"enabled":true,"enabled":false}"#
+    assert field(item, "role") == "user" && role(item) == .User
+    assert raw(item, "v") == "null" && raw(item, "key") == "" && !flag(item, "enabled")
+    for text in ["$item!", r#"{"role":"user", "v":"done","bad": [}"#] {
+        assert field(text, "role").is_empty() && raw(text, "v").is_empty() && role(text) == .Other
+    }
+    for text in [r#"{"v": [0.1, 2.000, 1e9, "🐓", true, null]}"#, r#"{"v":{"c":"\ud800"}}"#] {
+        let doc = std.json.Value.parse(text)?
+        assert raw(text, "v") == doc.get("v")?.encode()
+    }
+}
+
 test "wire: nested tool arguments are objects, not strings" {
     let c = Call { id: "req-1", name: "read", args: r#"{"path":"folder/a.txt"}"# }
     let encoded = call_json(c)

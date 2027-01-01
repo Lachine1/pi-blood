@@ -19,6 +19,7 @@ priv struct App {
     shell: UserBash = UserBash {}
     scratch: str = ""
     frames: piagent.Framer = piagent.Framer.new()
+    input_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     fragment: std.bytes.Bytes = std.bytes.Bytes.new()
     script: Vec<str> = []
     script_at: u64 = 0
@@ -94,7 +95,7 @@ priv fn flush(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, s
 }
 
 priv fn remember_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let prior = pistore.project(app.session, "")
+    let prior = pistore.settings(app.session)
     if !prior.error.is_empty() { app.error = prior.error; return }
     let fresh = prior.model.is_empty()
     if fresh || app.opts.provider != prior.provider || app.opts.model != prior.model {

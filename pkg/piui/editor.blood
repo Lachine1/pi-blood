@@ -58,6 +58,7 @@ priv const COMMANDS: [str; 18] = [
 ]
 
 pub fn set_commands(mut s: Screen, names: Vec<str>) {
+    s.viewport.edit_line = .None
     s.editor.extra.clear()
     for raw in names {
         let name = single_line(raw)
@@ -360,6 +361,7 @@ priv fn submit(mut s: Screen, follow: bool, mut actions: Vec<str>) {
     let text = expand(s.editor, 0, s.editor.doc.text.len()).trim()
     reset_editor(mut s.editor)
     s.viewport.top = .None
+    s.viewport.edit_line = .None
     if text.is_empty() { return }
     remember(mut s.editor, text)
     if text.starts_with("/") { actions.push("command:$text") }

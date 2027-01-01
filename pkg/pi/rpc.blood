@@ -15,8 +15,8 @@ priv fn response(id: str, command: str, reply: Reply) -> str {
 
 priv fn rpc(mut app: App, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process } {
     let doc = std.json.Value.parse(line) ?? .Null
-    let command = piwire.field(line, "type")
-    let id = piwire.raw(line, "id")
+    let command = if doc.get_view("type") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let id = if doc.get_view("id") is .Some(v) { v.encode() } else { "" }
     if !doc.is_object() || command.is_empty() || (!id.is_empty() && !id.starts_with("\"")) {
         let s = response("", "parse", fail_command("Expected a JSON object with a command type and optional string id"))
         output(mut app, "$s\n")
@@ -54,6 +54,7 @@ priv fn rpc(mut app: App, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.
 }
 
 priv fn model_info(o: piwire.Options) -> str {
+    if !o.model_info.is_empty() { return o.model_info.clone() }
     for model in o.models {
         if piwire.field(model, "provider") == o.provider && piwire.field(model, "id") == o.model { return model.clone() }
     }

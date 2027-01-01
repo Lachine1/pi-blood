@@ -29,6 +29,7 @@ priv fn change_level(mut app: App, action: str, level: str) -> Reply needs { std
 }
 
 priv fn select_row(mut opts: piwire.Options, item: str) {
+    opts.model_info = item.clone()
     opts.model = piwire.field(item, "id")
     opts.model_name = piwire.field(item, "name")
     opts.api = piwire.field(item, "api")

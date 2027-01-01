@@ -45,7 +45,7 @@ SINGLE_WORKER = {"BLOOD_JOBS": "1", "UV_THREADPOOL_SIZE": "1", "OMP_NUM_THREADS"
 TIMEOUT = 10
 SYNC_END = b"\x1b[?2026l"
 REF_VERSION = "1.12.0"
-PORT_VERSION = "pi-blood 0.1.3 (Pi v1.12.0)"
+PORT_VERSION = "pi-blood 0.1.4 (Pi v1.12.0)"
 
 
 def plan(rounds):

@@ -18,7 +18,8 @@ priv struct Model {
 priv fn reference(model: Model) -> str { "${model.provider}/${model.id}" }
 
 priv fn model_json(model: Model) -> str {
-    let out = "{\"provider\":${piwire.quote(model.provider)},\"id\":${piwire.quote(model.id)}"
+    let out = std.text.with_capacity(model.provider.len() + model.id.len() + model.base_url.len() + model.name.len() + model.api.len() + model.cost.len() + 144)
+    out.push("{\"provider\":${piwire.quote(model.provider)},\"id\":${piwire.quote(model.id)}")
     out.push(",\"api\":${piwire.quote(model.api)},\"baseUrl\":${piwire.quote(model.base_url)}")
     if !model.name.is_empty() { out.push(",\"name\":${piwire.quote(model.name)}") }
     if model.max_tokens > 0 { out.push(",\"maxTokens\":${model.max_tokens}") }
@@ -263,7 +264,8 @@ priv fn fixture_model(mut opts: piwire.Options, flags: Flags) -> bool fails { Us
     opts.provider = "portfixture"
     opts.model = "offline"
     opts.api = "faux"
-    opts.models.push(model_json(Model { provider: "portfixture", id: "offline", api: "faux", context_window: 128000, max_tokens: 16384 }))
+    opts.model_info = model_json(Model { provider: "portfixture", id: "offline", api: "faux", context_window: 128000, max_tokens: 16384 })
+    opts.models.push(opts.model_info.clone())
     true
 }
 
@@ -349,15 +351,15 @@ priv fn resolve_model(mut opts: piwire.Options, flags: Flags, cfg: Settings) nee
         fail UsageError { message: "Invalid control character in API key" }
     }
     if !scoped.is_empty() { models = scoped }
-    let active = reference(chosen)
+    opts.model_info = model_json(chosen)
     let seen = false
     for row in models {
-        if reference(row) == active {
-            opts.models.push(model_json(chosen))
+        if row.provider == chosen.provider && row.id == chosen.id {
+            opts.models.push(opts.model_info.clone())
             seen = true
         } else {
             opts.models.push(model_json(row))
         }
     }
-    if !seen { opts.models.push(model_json(chosen)) }
+    if !seen { opts.models.push(opts.model_info.clone()) }
 }

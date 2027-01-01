@@ -15,6 +15,7 @@ pub struct Session {
 /// Opaque bookkeeping, defaulted so a caller may project an in-memory Session literal.
 pub struct State {
     priv by_id: Map<str, u64> = []
+    priv name_at: Option<u64> = .None
     priv saved: Option<std.sys.Stat> = .None
     priv migrated: bool = false
 }
@@ -84,6 +85,7 @@ priv fn new_entry_id(s: Session) -> str needs { std.sys.Random } fails { Invalid
 }
 
 priv fn remember(mut s: Session, move line: str, move id: str) {
+    if entry_type(line) == "session_info" { s.state.name_at = .Some(s.entries.len()) }
     s.state.by_id.insert(id.clone(), s.entries.len())
     s.entries.push(line)
     s.leaf = id
@@ -99,6 +101,12 @@ pub fn select_leaf(mut s: Session, id: str) -> str {
 
 /// The most recent session_info is session-wide, not restricted to the active path.
 pub fn session_name(s: Session) -> str {
+    // All successful loads, appends and forks pass through remember. Keep
+    // the scan for callers constructing an unindexed Session by hand.
+    if s.state.by_id.len() == s.entries.len() {
+        let .Some(index) = s.state.name_at else { return "" }
+        return piwire.field(s.entries[index], "name").trim()
+    }
     let i = s.entries.len()
     while i > 0 {
         i -= 1

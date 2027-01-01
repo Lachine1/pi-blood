@@ -1,0 +1,383 @@
+{
+  "schema": 1,
+  "environment": {
+    "kernel": "6.6.87.2-microsoft-standard-WSL2",
+    "arch": "x86_64",
+    "libc": "glibc 2.41",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13400F",
+    "logical_cpus_allowed": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "python": "3.13.5",
+    "node": "v22.24.0",
+    "fd": "fdfind 10.2.0",
+    "pi": "1.12.0",
+    "blood": "pi-blood 0.1.4 (Pi v1.12.0)",
+    "port_sha256": "62a8dff75936ede5c6936046ca22af7fa76e0e993066259ef6a0d7e7d88de6d8",
+    "port_bytes": 3418552,
+    "pi_package_json_sha256": "a6fd11b09c565d411230d339989661b3e7a86c9bd7f1cdf1399ebff3d1c4325d",
+    "pi_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "rpc_fixture_sha256": "83bff4ad564190d6ebda04efcf9f4bb8c40cc41e32b0c398c0c4d16ed2394f43",
+    "pty_fixture_sha256": "2d3412cb02f4ecc4340dcf963589ba99d6c5ee7bcf6c3e1dfd2e2b70675f4733",
+    "test_fixture_sha256": "9811cfac95ea5cca88929b114c7402ffd9307f1de17140bf4c6815db0936c201",
+    "runner_sha256": "4b9d70e6b3590c4061d5deb2fc3adb187e1c6da0000047de4df7d7dd0fef3fea"
+  },
+  "idle_script_sha256": "eade26984fd78eeba66be2d7bbb0d4bdd2840c4c1b407c270767b2ea120cbcce",
+  "cpu": 2,
+  "control_cpu": 0,
+  "seconds_per_window": 4.0,
+  "programs": [
+    "pi",
+    "blood",
+    "before"
+  ],
+  "samples": [
+    {
+      "mode": "fullscreen",
+      "round": 0,
+      "program": "pi",
+      "initial": {
+        "elapsed_ns": 4003224587,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4020016364,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 0,
+      "program": "blood",
+      "initial": {
+        "elapsed_ns": 4019392191,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4004055158,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 0,
+      "program": "before",
+      "initial": {
+        "elapsed_ns": 4016718090,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4009321484,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 0,
+      "program": "pi",
+      "initial": {
+        "elapsed_ns": 4020966884,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4020790864,
+        "tick_hz": 100,
+        "cpu_ticks": 6,
+        "voluntary_switches": 3,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 0,
+      "program": "blood",
+      "initial": {
+        "elapsed_ns": 4016830539,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4001897323,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 0,
+      "program": "before",
+      "initial": {
+        "elapsed_ns": 4016697927,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4020956998,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 1,
+      "program": "blood",
+      "initial": {
+        "elapsed_ns": 4020548614,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4021572251,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 1,
+      "program": "before",
+      "initial": {
+        "elapsed_ns": 4012227596,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4019973640,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 1,
+      "program": "pi",
+      "initial": {
+        "elapsed_ns": 4021327320,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4020707110,
+        "tick_hz": 100,
+        "cpu_ticks": 7,
+        "voluntary_switches": 8,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 1,
+      "program": "blood",
+      "initial": {
+        "elapsed_ns": 4016823740,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4018754928,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 1,
+      "program": "before",
+      "initial": {
+        "elapsed_ns": 4019504620,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4010796974,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 1,
+      "program": "pi",
+      "initial": {
+        "elapsed_ns": 4020343486,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4001785076,
+        "tick_hz": 100,
+        "cpu_ticks": 7,
+        "voluntary_switches": 13,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 2,
+      "program": "before",
+      "initial": {
+        "elapsed_ns": 4020598639,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4017112487,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 2,
+      "program": "pi",
+      "initial": {
+        "elapsed_ns": 4019416743,
+        "tick_hz": 100,
+        "cpu_ticks": 1,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4021325156,
+        "tick_hz": 100,
+        "cpu_ticks": 7,
+        "voluntary_switches": 3,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "fullscreen",
+      "round": 2,
+      "program": "blood",
+      "initial": {
+        "elapsed_ns": 4012868716,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4015485296,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 2,
+      "program": "before",
+      "initial": {
+        "elapsed_ns": 4021340119,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4012203643,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 2,
+      "program": "pi",
+      "initial": {
+        "elapsed_ns": 4013813833,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 1,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4021313855,
+        "tick_hz": 100,
+        "cpu_ticks": 8,
+        "voluntary_switches": 6,
+        "terminal_bytes": 0
+      }
+    },
+    {
+      "mode": "regular",
+      "round": 2,
+      "program": "blood",
+      "initial": {
+        "elapsed_ns": 4005873581,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      },
+      "settled": {
+        "elapsed_ns": 4013752252,
+        "tick_hz": 100,
+        "cpu_ticks": 0,
+        "voluntary_switches": 0,
+        "terminal_bytes": 0
+      }
+    }
+  ],
+  "before_version": "pi-blood 0.1.3 (Pi v1.12.0)",
+  "before_sha256": "2fbfa29151e51865209cf0833cd37829348927ea50ec0816a1da7f5fbd7c070c"
+}

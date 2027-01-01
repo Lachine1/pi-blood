@@ -58,7 +58,7 @@ priv fn projection_message(move message: std.json.Value, edit: Option<std.json.V
 
 // Walk leaf-to-root: the first edit seen for a target wins. Keep reading settings beyond
 // the compaction boundary; the checkpoint replaces pre-compaction system messages only.
-priv fn projection(s: Session, leaf: str) -> Projection fails { Invalid } {
+priv fn projection(s: Session, leaf: str, choices: bool = false) -> Projection fails { Invalid } {
     let path = path_indices(s, leaf)?
     let out = Projection {}
     let edits: Map<str, std.json.Value> = []
@@ -72,6 +72,14 @@ priv fn projection(s: Session, leaf: str) -> Projection fails { Invalid } {
     let i = path.len()
     while i > 0 {
         i -= 1
+        if choices {
+            if found_model && found_thinking { break }
+            // Only validated entries use the fast path. Structural fields
+            // are unique, so a cursor agrees with record() on their type.
+            let kind = entry_type(s.entries[path[i]])
+            let want_model = !found_model && (kind is "model_change" | "message")
+            if !want_model && (found_thinking || kind != "thinking_level_change") { continue }
+        }
         let doc = record(s.entries[path[i]])?
         let kind = field(doc, "type")
         let id = field(doc, "id")
@@ -92,11 +100,11 @@ priv fn projection(s: Session, leaf: str) -> Projection fails { Invalid } {
                 out.model = field(msg, "model")
                 found_model = true
             }
-            if retained && !(role == "system" && summary != "") {
+            if !choices && retained && !(role == "system" && summary != "") {
                 let text = projection_message(msg, edits.get_cloned(id))
                 if text != "" { out.messages.push(text); out.origins.push(id.clone()) }
             }
-        } else if retained {
+        } else if !choices && retained {
             if kind == "context_edit" {
                 let target = field(doc, "targetId")
                 if !edits.contains(target) { edits.insert(target, member(doc, "replacement")) }
@@ -124,6 +132,16 @@ priv fn projection(s: Session, leaf: str) -> Projection fails { Invalid } {
     }
     out.messages.reverse()
     out.origins.reverse()
+    out
+}
+
+/// The same branch choices as project(), without building the entire
+/// transcript for every input. Hand-built sessions lack the validated
+/// index, so keep the full validation path for those.
+pub fn settings(s: Session) -> Projection {
+    let indexed = s.state.by_id.len() == s.entries.len()
+    let out = projection(s, "", indexed) catch { Invalid { reason } => return Projection { error: reason } }
+    if !indexed { out.messages.clear(); out.origins.clear() }
     out
 }
 

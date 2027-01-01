@@ -6,9 +6,9 @@ This is an independent native Linux port of [Pi v1.12.0](https://github.com/eare
 
 ## Try it without an API key
 
-Download [the Linux preview and checksum](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.3). Select `pi-blood-0.1.3-linux-x86_64.tar.gz`, not GitHub’s source-only archive. If you cloned this repo, [build from source](#build-and-verify) instead.
+For this preview, use `pi-blood-0.1.4-linux-x86_64.tar.gz` with its matching checksum, not a source-only snapshot. If you cloned the repository, [build from source](#build-and-verify) instead. Earlier builds are available on the [releases page](https://github.com/Lachine1/pi-blood/releases).
 
-The archive includes source and a Linux x86-64 executable. The prebuilt binary needs glibc 2.36 or newer (or a compatible backport with `GLIBC_ABI_DT_RELR`) and the OpenSSL build of libcurl 7.85 or newer (`libcurl.so.4` with `CURL_OPENSSL_4`). These are ELF requirements, not a test on every distribution. Extract the archive and run these commands from the `pi-blood` directory.
+The archive includes source and a Linux x86-64 executable. It needs glibc 2.36 or newer (or a compatible `GLIBC_ABI_DT_RELR` backport). **Local use does not need libcurl.** For HTTP providers, install the OpenSSL build of libcurl 7.85 or newer (`libcurl.so.4`, `CURL_OPENSSL_4`). The program loads it at runtime. Extract the archive and run these commands from the `pi-blood` directory.
 
 ```sh
 sha256sum --check --quiet SHA256SUMS
@@ -19,20 +19,26 @@ sha256sum --check --quiet SHA256SUMS
 
 The example prints `The brass key hangs beside the blue door.` Change `examples/read-note/note.txt` and the answer changes. `portfixture/offline` is a scripted test provider. It asks the real `read` tool for `note.txt` and returns that result. It is **not** a local LLM. `--offline` alone does not prevent normal model inference.
 
-## Performance against Pi 1.12.0
+## Performance
 
-These results are for **0.1.2**, the release that switched from polling to waiting for events. Linux recorded **zero CPU ticks** in 12 idle windows before and after tool use. Fullscreen idle memory was 10.93 MiB for Blood and 113.51 MiB for Pi.
+On this Linux host, 0.1.4 cut time to the first fullscreen frame by **72.7%** compared with 0.1.3. With 61 skills loaded, it cut time to the first frame by **63.8%**. Both launch checks were faster in all 20 pairs.
 
-| Median, 20 paired runs | Pi 1.12.0 | pi-blood 0.1.2 |
-|:--|--:|--:|
-| First fullscreen frame | 225.69 ms | 6.57 ms |
-| Launch, read a file and exit (`-p`) | 257.67 ms | 8.62 ms |
-| Enter to reply in the open editor | 77.79 ms | 9.59 ms |
-| Key redraw after a 60 ms pause | 4.73 ms | 0.76 ms |
-| Key redraw immediately after a frame | 0.93 ms | 0.50 ms |
-| Window resize | 5.70 ms | 0.94 ms |
+| Median, default CPU settings | pi-blood 0.1.3 | pi-blood 0.1.4 | Change |
+|:--|--:|--:|--:|
+| First fullscreen frame | 6.21 ms | 1.70 ms | -72.7% |
+| First frame with 61 skills | 5.69 ms | 2.06 ms | -63.8% |
+| Launch through palette redraw with 61 skills | 5.92 ms | 2.51 ms | -57.6% |
+| Enter to file-backed reply, fullscreen | 8.72 ms | 8.00 ms | -8.3% |
+| Offline file read, including startup and exit | 5.74 ms | 1.80 ms | -68.7% |
+| Warm state, 1,000 messages | 87.70 µs | 43.05 µs | -50.9% |
+| Prompt to completed turn, 1,000 messages | 11.20 ms | 9.67 ms | -13.6% |
+| Launch to first RPC state | 5.72 ms | 5.88 ms | +2.8% |
+| Unicode paste, fullscreen | 0.63 ms | 0.74 ms | +16.4% |
+| Idle memory, configured fullscreen client | 11.00 MiB | 14.07 MiB | +28.0% |
 
-Both programs used the same Linux VM, loopback service and real file. The terminal timings measure output reaching a fullscreen pseudo-terminal, not display refresh or model speed. [See the idle measurements, raw samples, quartiles and rerun commands](https://github.com/Lachine1/pi-blood/tree/v0.1.2/benchmarks).
+The main tradeoff is memory. When a provider is configured, the editor prepares the HTTP client while you type. It used 3.07 MiB more before the first request. The first RPC state and fullscreen paste also took a little longer. Local commands and the offline fixture no longer load the HTTP library.
+
+These measurements use 20 paired rounds, local files and a loopback provider. Terminal timings stop when the PTY receives the output, not when a monitor displays it. They do not measure hosted model speed. The repository’s `benchmarks/README.md` compares both releases and upstream Pi 1.12.0, with raw samples and quartiles.
 
 ## Use a model
 
