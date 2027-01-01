@@ -1,5 +1,21 @@
 namespace piui
 
+test "titles use the true directory name, follow renames and strip terminal controls" {
+    for mode in ["regular", "fullscreen"] {
+        let s = init("~ (main)", "tiny", mode)
+        set_startup(mut s, Startup { directory: "demo\x1b]52;untrusted\x07" })
+        let startup = draw(mut s, 92, 28)
+        assert startup.contains("\x1b]0;π - demo\x07") && !startup.contains("untrusted")
+        assert feed(mut s, "x").is_empty()
+        assert !draw(mut s, 92, 28).contains("\x1b]")
+        observe(mut s, r#"{"type":"session_info_changed","name":"safe\u0007\u001b[2J\u001b]0;bad\u0007"}"#)
+        let named = draw(mut s, 92, 28)
+        assert named.contains("\x1b]0;π - safe - demo\x07")
+        assert !named.contains("bad") && !named.contains("\x1b[2J")
+        assert draw(mut s, 92, 28).is_empty()
+    }
+}
+
 // Coordinates are zero-based, measured in the pinned Pi TUI, not byte offsets.
 test "main buffer startup has a chat spacer and wraps a separator at its actual column" {
     let s = init("/repo", "local", "regular")

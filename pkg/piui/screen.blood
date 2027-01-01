@@ -5,6 +5,7 @@ namespace piui
 // Only names and paths actually loaded by the caller belong here. No UI path
 // opens resource files or reads settings from the current project.
 pub struct Startup {
+    pub directory: str = ""
     pub quiet: str = "none"
     pub verbose: bool = false
     pub context: Vec<str> = []
@@ -27,9 +28,13 @@ pub struct Screen {
     priv model: str
     priv fullscreen: bool
     priv colors: Palette = Palette {}
+    priv system: bool = false
+    priv report: ColorReport = ColorReport {}
     priv welcome: Startup = Startup {}
     priv layout: Layout = Layout {}
     priv name: str = ""
+    priv title_dirty: bool = false
+    priv bug_hint: bool = false
     priv thinking: str = ""
     priv supports_thinking: bool = true
     priv automatic: bool = false
@@ -96,6 +101,9 @@ pub fn reset_session(mut s: Screen, cwd: str, model: str) {
     let mode = if s.fullscreen { "fullscreen" } else { "regular" }
     let previous = std.mem.replace(mut s, init(cwd, model, mode))
     s.colors = previous.colors
+    s.system = previous.system
+    s.report = previous.report
+    s.bug_hint = previous.bug_hint
     s.layout = previous.layout
     s.hide_thinking = previous.hide_thinking
     s.input = previous.input
@@ -112,20 +120,27 @@ pub fn reset_session(mut s: Screen, cwd: str, model: str) {
     }
 }
 
-/// Switch between Pi's built-in dark (default) and light themes. Ignore other
-/// names. Retain the last frame so the next draw only replaces changed rows.
+priv fn replace_colors(mut s: Screen, move colors: Palette) {
+    s.colors = colors
+    for card in mut s.transcript { card.columns = 0 }
+}
+
+/// The terminal supplies the system theme. Explicit light/dark settings
+/// never depend on a reply or a stale probe from the previous selection.
 pub fn set_theme(mut s: Screen, theme: str) {
-    if s.closed || (theme != "dark" && theme != "light") { return }
+    if s.closed || !(theme is "system" | "light" | "dark") { return }
     let light = theme == "light"
-    if light == s.colors.light { return }
-    s.colors = palette(light, s.colors.indexed)
+    if s.system == (theme == "system") && (s.system || light == s.colors.light) { return }
+    s.system = theme == "system"
+    let colors = if s.system { system_palette(s.report, s.colors.indexed) } else { palette(light, s.colors.indexed) }
+    replace_colors(mut s, move colors)
 }
 
 /// Set once before the first frame. Subsequent conversations share the same
 /// physical terminal; /new must not promote a shell into an exclusive pane.
 pub fn set_terminal(mut s: Screen, indexed: bool, buffer: MainBuffer, layout: Layout = Layout {}) {
     if s.closed || !s.viewport.frame.is_empty() { return }
-    s.colors = palette(s.colors.light, indexed)
+    s.colors = if s.system { system_palette(s.report, indexed) } else { palette(s.colors.light, indexed) }
     s.viewport.buffer = buffer
     s.layout = layout
     s.layout.editor_padding = std.num.min(layout.editor_padding, 3)
@@ -145,6 +160,7 @@ pub fn awaiting_cursor(s: Screen) -> bool { s.viewport.measuring }
 
 pub fn set_startup(mut s: Screen, move info: Startup) {
     if s.closed { return }
+    s.title_dirty = true
     s.welcome = info
     if !s.transcript.is_empty() && s.transcript[0].kind == "header" { s.transcript[0].columns = 0 }
 }

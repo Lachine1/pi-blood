@@ -52,6 +52,7 @@ if [[ -n $ref ]]; then
   python3 -B tests/terminal_compare.py "$bin" "${compare[@]}"
   if [[ -n ${PI_TEST_FD:-} ]] || command -v fd >/dev/null || command -v fdfind >/dev/null; then
     python3 -B tests/render_compare.py "$bin" "${compare[@]}"
+    python3 -B tests/startup_compare.py "$bin" "${compare[@]}"
   else
     printf 'SKIP exact TUI comparison: set PI_TEST_FD to fd or fdfind (required by upstream Pi).\n' >&2
   fi

@@ -6,7 +6,7 @@ This is an independent native Linux port of [Pi v1.12.0](https://github.com/eare
 
 ## Try it without an API key
 
-Download [the Linux preview and checksum](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.2). Select `pi-blood-0.1.2-linux-x86_64.tar.gz`, not GitHub’s source-only archive. If you cloned this repo, [build from source](#build-and-verify) instead.
+Download [the Linux preview and checksum](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.3). Select `pi-blood-0.1.3-linux-x86_64.tar.gz`, not GitHub’s source-only archive. If you cloned this repo, [build from source](#build-and-verify) instead.
 
 The archive includes source and a Linux x86-64 executable. The prebuilt binary needs glibc 2.36 or newer (or a compatible backport with `GLIBC_ABI_DT_RELR`) and the OpenSSL build of libcurl 7.85 or newer (`libcurl.so.4` with `CURL_OPENSSL_4`). These are ELF requirements, not a test on every distribution. Extract the archive and run these commands from the `pi-blood` directory.
 
@@ -21,7 +21,7 @@ The example prints `The brass key hangs beside the blue door.` Change `examples/
 
 ## Performance against Pi 1.12.0
 
-The editor now sleeps until input, a resize, a signal or an outstanding deadline wakes it. Linux recorded **zero CPU ticks** in 12 idle windows before and after tool use. Fullscreen idle memory was 10.93 MiB for Blood and 113.51 MiB for Pi.
+These results are for **0.1.2**, the release that switched from polling to waiting for events. Linux recorded **zero CPU ticks** in 12 idle windows before and after tool use. Fullscreen idle memory was 10.93 MiB for Blood and 113.51 MiB for Pi.
 
 | Median, 20 paired runs | Pi 1.12.0 | pi-blood 0.1.2 |
 |:--|--:|--:|
@@ -58,15 +58,19 @@ The 477 local catalog entries are metadata from the pinned Pi release, not a gua
 
 Project trust controls discovery of local settings, prompts, skills and instructions, not the filesystem or shell. Pass `--no-approve` to ignore those resources. Only use `--approve` with a project you trust.
 
+The startup list includes user skills from your agent directory and `~/.agents/skills`, even outside a trusted project. With a file reader enabled, the system prompt includes eligible names, descriptions and paths, not the skill bodies. Use `--no-skills` to skip automatic discovery. Explicit `--skill PATH` still works.
+
 - `--tools read,ls,grep,find` enables the read/search set. `grep` needs `rg`. `find` walks directories natively.
 - `-e /absolute/path/to/extension.ts` runs trusted local TypeScript or `.mjs` code with a separate Node process. Keep `out/pi-extension-host.mjs` beside the executable. The host was tested with Node 22.24.0. `--no-extensions` disables discovery, not explicit `-e` paths. This build never discovers extensions automatically. `/reload` reloads the explicit extensions. See [the supported subset](docs/COVERAGE.md#extensions-and-mcp).
 - MCP is opt-in. Set `PI_BLOOD_MCP_CONFIG` to an absolute path to a trusted JSON file containing `mcpServers`. Each local stdio server specifies `command` and optionally an `args` array, `cwd` and `timeout` in seconds. No shell expansion or inherited environment. `--no-mcp` disables it. This build deliberately applies `--tools` as an allowlist to MCP too.
 
 ## Interaction and sessions
 
-`--tui-mode fullscreen` uses the alternate buffer. `--tui-mode regular` runs inline so you can scroll back through shell output. Choose `--use-theme light` or `--use-theme dark`. The footer shortens home paths to `~` and shows the branch of an ordinary Git checkout at startup, followed by the session name if set.
+`--tui-mode fullscreen` uses the alternate buffer. `--tui-mode regular` runs inline so you can scroll back through shell output. The default `system` theme uses the foreground, background and palette reported by the terminal. Without a background reply it uses ANSI colors and faint text. Choose `--use-theme light` or `--use-theme dark` for fixed colors. The tab title uses the directory name and, if set, the session name. The footer shortens home paths to `~` and shows the branch of an ordinary Git checkout at startup, followed by the session name if set.
 
-Ctrl+O expands tool output and startup details. Ctrl+T toggles thinking blocks. Ctrl+P cycles models at the current provider and endpoint. Enter during a run steers; Alt+Enter or Ctrl+Q queues a follow-up. Escape aborts and puts queued text back in the editor. Ctrl+D exits from an empty editor. Type `/help` or `/hotkeys` for more.
+Ctrl+O expands tool output and startup details. Ctrl+T toggles thinking blocks. Ctrl+P cycles models at the current provider and endpoint. Enter during a run steers; Alt+Enter or Ctrl+Q queues a follow-up. Escape aborts and puts queued text back in the editor. Ctrl+D exits from an empty editor. Type `/hotkeys` for local shortcuts or run `pi-blood --help` for CLI options.
+
+**`/help` goes to the model** unless a loaded command handles it. It can incur a charge. The footer uses reported token counts when available and estimates context usage from messages when a turn fails. The model, context limit and path reflect your current settings and directory, not the upstream Pi installation.
 
 To use the terminal's own cursor and a wider editor margin, merge these fields into your agent's `settings.json`:
 
@@ -106,6 +110,9 @@ The strict terminal comparison needs `fd` or `fdfind` because upstream checks fo
 
 ```sh
 python3 -B tests/render_compare.py out/pi-blood --reference /absolute/path/to/pi --fd /absolute/path/to/fd
+python3 -B tests/startup_compare.py out/pi-blood --reference /absolute/path/to/pi --fd /absolute/path/to/fd
+# Optional: GTK 3, VTE 0.80+ with Python GI bindings and Xvfb
+xvfb-run -a -s '-screen 0 2200x1440x24 -nolisten tcp' python3 -B tests/vte_startup.py out/pi-blood --reference /absolute/path/to/pi --fd /absolute/path/to/fd
 ```
 
 See `UPSTREAM` for pinned inputs, `LICENSE` and `NOTICE.md` for attribution. The TypeScript files under `tests/oracle` are test-only. Nothing in the build fetches Pi or provider data.

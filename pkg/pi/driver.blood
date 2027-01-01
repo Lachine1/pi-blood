@@ -11,6 +11,7 @@ priv struct App {
     pane: Pane = Pane {}
     branch: str = ""
     loaded_extensions: bool = false
+    skipped_resources: bool = false
     mcp: str = ""
     extras: Vec<str> = []
     host: piext.Host = piext.closed("")

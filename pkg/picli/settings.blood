@@ -222,7 +222,7 @@ priv fn settings(mut opts: piwire.Options, flags: Flags) -> Settings needs { std
     if !flags.tui_mode.is_empty() { opts.tui_mode = flags.tui_mode.clone() }
     let theme = if flags.theme.is_empty() { setting(cfg, "theme") } else { flags.theme.clone() }
     if !theme.is_empty() {
-        if !(theme is "light" | "dark") { fail UsageError { message: "Invalid theme in settings.json: expected light or dark" } }
+        if !(theme is "system" | "light" | "dark") { fail UsageError { message: "Invalid theme in settings.json: expected system, light or dark" } }
         opts.theme = theme
     }
     opts.max_turns = flags.max_turns ?? opts.max_turns

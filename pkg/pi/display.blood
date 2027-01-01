@@ -111,8 +111,33 @@ priv fn ui_cwd(app: App) -> str {
     shown
 }
 
+// Do not show a trust warning just because a user has not approved an
+// empty directory. Probe names only, not the contents of untrusted files.
+priv fn skipped_project_resources(cwd: str, home: str) -> bool needs { std.sys.Fs } {
+    if cwd != home {
+        let config = std.path.join(cwd, ".pi")
+        if (try std.sys.Fs.lstat(config)) is .Ok(st) && st.kind is .Dir {
+            for entry in ["settings.json", "mcp.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"] {
+                if std.sys.Fs.exists(std.path.join(config, entry)) ?? false { return true }
+            }
+        }
+    }
+    let dir = cwd.clone()
+    while !dir.is_empty() && dir != home && dir != "/" {
+        if std.sys.Fs.exists(std.path.join(dir, ".agents/skills")) ?? false { return true }
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { break }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = parent
+    }
+    false
+}
+
 priv fn ui_startup(mut app: App) {
-    let info = piui.Startup { quiet: app.opts.quiet_startup.clone(), verbose: app.opts.verbose }
+    let info = piui.Startup {
+        directory: std.path.file_name(app.opts.cwd) ?? app.opts.cwd.clone(),
+        quiet: app.opts.quiet_startup.clone(), verbose: app.opts.verbose
+    }
     for path in app.opts.context_paths {
         let rel = std.path.relative(app.opts.cwd, path)
         if rel.starts_with("../") || std.path.is_abs(rel) { info.context.push(home_path(path, app.home)) }
@@ -129,7 +154,7 @@ priv fn ui_startup(mut app: App) {
             info.extensions.push(label)
         }
     }
-    if !app.opts.trusted {
+    if app.skipped_resources {
         info.warnings.push("This project is not trusted. Project .pi resources are ignored. Use --approve only if you trust this directory.")
     }
     if !app.pane.warning.is_empty() { info.warnings.push(app.pane.warning.clone()) }

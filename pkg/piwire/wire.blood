@@ -45,6 +45,7 @@ pub struct Request {
     pub timeout_ms: u64 = 120000
     pub max_tokens: u64 = 0
     pub retries: u64 = 2
+    pub terminal_diagnostics: bool = false
 }
 
 pub const EMPTY_USAGE: str = r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#
@@ -56,6 +57,8 @@ pub struct Answer {
     pub stop: str = "stop"
     pub usage: str = EMPTY_USAGE
     pub error: str = ""
+    // For a live terminal only. Not part of messages, exports or history.
+    pub diagnostic: str = ""
     pub content: str = ""
 }
 

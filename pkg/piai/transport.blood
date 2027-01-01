@@ -12,6 +12,7 @@ priv struct Meta {
     status: u64 = 0
     retry_ms: i64 = -1
     should_retry: i64 = 0
+    terminal_diagnostics: u64 = 0
 }
 
 pub shareable extern service Curl {
@@ -32,12 +33,14 @@ pub struct Post {
     pub timeout_ms: u64 = 120000
     pub retries: u64 = 0
     pub allow_loopback_http: bool = false
+    pub terminal_diagnostics: bool = false
 }
 
 pub struct Response {
     pub status: u64 = 0
     pub error: str = ""
     pub aborted: bool = false
+    pub diagnostic: str = ""
 }
 
 // Send the canonical URL that was checked. Only literal loopback authorities
@@ -87,13 +90,27 @@ priv fn attempt(req: Post, url: str, headers: [u8], mut meta: Meta, cancelled: (
     }
     defer Curl.close(t)
     let buf = std.bytes.Bytes.zeroed(65536)
+    let problem = std.bytes.Bytes.new()
+    defer problem.zeroize()
     loop {
         if cancelled() { return cancelled_response() }
         let n = Curl.step(t, mut buf.slice_mut(0, 65536), mut meta)
         if cancelled() { return cancelled_response() }
         if n == -1 { continue }
         let status = meta.status
-        if status >= 300 { return Response { status, error: "Provider HTTP $status" } }
+        if status >= 300 {
+            // Fail closed on incomplete, oversized or unstructured replies. Do
+            // not pass these bytes to the streaming decoder or assistant log.
+            let failed = Response { status, error: "Provider HTTP $status" }
+            if !req.terminal_diagnostics || status < 400 || status >= 500 || n < 0 { return failed }
+            if n > 0 {
+                if n.to_u64() > 4096 - problem.len() { return failed }
+                problem.push_bytes(buf.view_range(0, n.to_u64()))
+                continue
+            }
+            if problem.len() > 0 { failed.diagnostic = diagnostic_text(status, problem.to_str() ?? "", req.headers) }
+            return failed
+        }
         if n < 0 {
             if n == -3 {
                 meta.should_retry = -1
@@ -118,7 +135,8 @@ priv fn retryable(meta: Meta) -> bool {
 }
 
 /// Synchronous, cancellable POST. Only 2xx response bytes reach consume. A false
-/// return stops reading normally. Non-2xx replies never expose the response body.
+/// return stops reading normally. Errors expose only a status. Interactive
+/// clients can request a separate, filtered diagnostic for the current frame.
 /// Retries apply to pre-stream failures only; timeout_ms applies to each attempt.
 pub fn post(req: Post, cancelled: () -> bool, consume: [u8] -> bool) -> Response needs { Curl, std.sys.Clock } {
     if cancelled() { return cancelled_response() }
@@ -137,7 +155,7 @@ pub fn post(req: Post, cancelled: () -> bool, consume: [u8] -> bool) -> Response
     let retries: u64 = 0
     let backoff: i64 = 500
     loop {
-        let meta = Meta {}
+        let meta = Meta { terminal_diagnostics: if req.terminal_diagnostics { 1 } else { 0 } }
         let result = attempt(req, url, headers, mut meta, cancelled, consume)
         if result.aborted || result.error.is_empty() || retries >= req.retries || !retryable(meta) { return result }
         if meta.retry_ms > 60000 { return Response { status: meta.status, error: "Provider retry delay exceeds 60 seconds" } }

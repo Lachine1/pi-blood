@@ -1,0 +1,70 @@
+// Context estimation follows Pi's compaction/compaction.ts. A failed turn
+// still has its system and user messages, even though it did not return a
+// usage record. Estimates never contribute to billing or token counters.
+namespace piui
+
+// The reference counts JS string length (UTF-16 units), not UTF-8 bytes.
+priv fn units(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+priv fn block_units(message: std.json.Value) -> u64 {
+    let .Some(blocks) = message.get_view("content") else { return 0 }
+    if blocks.as_str() is .Some(text) { return units(text) }
+    if !blocks.is_array() { return 0 }
+    let n: u64 = 0
+    for i in 0..blocks.len() {
+        let .Some(block) = blocks.at_view(i) else { continue }
+        match field(block, "type") {
+            "text" => n += units(field(block, "text"))
+            "thinking" => n += units(field(block, "thinking"))
+            "image" => n += 4800
+            "toolCall" => {
+                n += units(field(block, "name"))
+                if block.get_view("arguments") is .Some(args) { n += units(args.encode()) }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn estimate_context(message: std.json.Value) -> u64 {
+    let n: u64 = 0
+    match field(message, "role") {
+        "system" => {
+            n = block_units(message)
+            if message.get_view("sections") is .Some(sections) && sections is .Object { values, .. } {
+                for i in 0..values.len() { n += units(values.get(i).as_str() ?? "") }
+            }
+            if message.get_view("toolsAdded") is .Some(tools) && tools.is_array() { n += units(tools.encode()) }
+        }
+        "bashExecution" => {
+            if !flag(message, "excludeFromContext") { n = units(field(message, "command")) + units(field(message, "output")) }
+        }
+        "branchSummary" | "compactionSummary" => n = units(field(message, "summary"))
+        "user" | "assistant" | "custom" | "toolResult" => n = block_units(message)
+        _ => {}
+    }
+    (n + 3) / 4
+}
+
+priv fn suggest_report(reason: str) -> bool {
+    let lower = std.text.ascii_lower_str(reason)
+    for word in ["abort", "cancel", "rate limit", "timed out", "timeout", "overloaded", "connection failed", "retry delay"] {
+        if lower.contains(word) { return false }
+    }
+    for status in ["408", "409", "429", "500", "502", "503", "504", "520", "524", "525"] {
+        if lower.starts_with("provider http $status") || lower.starts_with("$status:") { return false }
+    }
+    true
+}
+
+// Attach only to the current in-flight card. The separate durable error is
+// still emitted and saved by the agent; no diagnostic becomes a prompt.
+pub fn provider_detail(mut s: Screen, detail: str) {
+    if !s.busy || s.closed { return }
+    if s.assistant is .Some(index) { s.transcript[index].detail = single_line(detail) }
+}

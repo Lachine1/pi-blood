@@ -22,6 +22,8 @@ priv struct Part {
 priv struct Card {
     kind: str
     text: str = ""
+    detail: str = ""
+    suggest_bug: bool = false
     parts: Vec<Part> = []
     id: str = ""
     tool: str = ""
@@ -65,7 +67,7 @@ priv fn slot_of(event: std.json.Value) -> Option<u64> {
     .None
 }
 
-priv fn usage(mut stats: Usage, data: std.json.Value) {
+priv fn usage(mut stats: Usage, data: std.json.Value, valid: bool) {
     let input = count(data, "input")
     let output = count(data, "output")
     let read = count(data, "cacheRead")
@@ -76,8 +78,9 @@ priv fn usage(mut stats: Usage, data: std.json.Value) {
     stats.write = std.num.min(stats.write + write, MAX_COUNT)
     let prompt = input + read + write
     stats.hit_rate = if prompt > 0 { .Some(decimal_tenth(read.to_f64() / prompt.to_f64() * 100.0)) } else { .None }
-    stats.latest = count(data, "totalTokens")
-    if stats.latest == 0 { stats.latest = prompt + output }
+    let measured = count(data, "totalTokens")
+    if measured == 0 { measured = prompt + output }
+    if valid && measured > 0 { stats.latest = measured }
     if data.get_view("cost") is .Some(cost) {
         if cost.get_view("total") is .Some(total) {
             let amount = std.num.parse_f64(total.encode()) ?? 0.0
@@ -324,7 +327,8 @@ priv fn delta(mut s: Screen, event: std.json.Value) {
 
 priv fn finish_assistant(mut s: Screen, index: u64, message: std.json.Value) {
     s.transcript[index].state = "complete"
-    if message.get_view("usage") is .Some(data) { usage(mut s.stats, data) }
+    let stop = field(message, "stopReason")
+    if message.get_view("usage") is .Some(data) { usage(mut s.stats, data, !(stop is "error" | "aborted")) }
     if s.busy {
         let model = single_line(field(message, "model"))
         let level = single_line(field(message, "thinkingLevel"))
@@ -334,11 +338,13 @@ priv fn finish_assistant(mut s: Screen, index: u64, message: std.json.Value) {
         }
         if !level.is_empty() { s.thinking = level }
     }
-    let stop = field(message, "stopReason")
     let reason = clean(field(message, "errorMessage"))
+    if stop == "error" && !s.transcript[index].detail.is_empty() {
+        reason = std.mem.take(mut s.transcript[index].detail)
+    }
     let error = match stop {
         "length" => "Response was truncated before completion."
-        "aborted" => if reason.is_empty() || reason == "Request was aborted" { "Operation aborted" } else { reason }
+        "aborted" => if reason.is_empty() || reason == "Request was aborted" { "Operation aborted" } else { reason.clone() }
         "error" => if reason.is_empty() { "Error: Unknown error" } else { "Error: $reason" }
         _ => ""
     }
@@ -353,6 +359,10 @@ priv fn finish_assistant(mut s: Screen, index: u64, message: std.json.Value) {
             }
         }
         if !applied { s.transcript[index].text = error }
+        if s.busy && stop == "error" && !s.bug_hint && suggest_report(reason) {
+            s.bug_hint = true
+            s.transcript[index].suggest_bug = true
+        }
     }
     s.transcript[index].columns = 0
     s.assistant = .None
@@ -384,6 +394,9 @@ priv fn observe_bash(mut s: Screen, message: std.json.Value, start: bool) {
 }
 
 priv fn observe_message(mut s: Screen, message: std.json.Value, start: bool) {
+    if !start {
+        s.stats.latest = std.num.min(MAX_COUNT, s.stats.latest + estimate_context(message))
+    }
     match field(message, "role") {
         "user" => {
             if !start && s.user_started {
@@ -501,7 +514,10 @@ pub fn observe(mut s: Screen, event: str) {
             add_queue(mut s, data, "steering", "Steering")
             add_queue(mut s, data, "followUp", "Follow-up")
         }
-        "session_info_changed" => s.name = single_line(field(data, "name"))
+        "session_info_changed" => {
+            s.name = single_line(field(data, "name"))
+            s.title_dirty = true
+        }
         "thinking_level_changed" => s.thinking = single_line(field(data, "level"))
         "thinking_level_change" => s.thinking = single_line(field(data, "thinkingLevel"))
         "model_change" | "model_changed" => model_update(mut s, data)

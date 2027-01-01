@@ -188,7 +188,7 @@ priv fn value_flag(flag: str, value: str, mut opts: piwire.Options, mut flags: F
             flags.tui_mode = value.clone()
         }
         "--use-theme" => {
-            if !(value is "light" | "dark") { fail UsageError { message: "--use-theme requires light or dark" } }
+            if !(value is "system" | "light" | "dark") { fail UsageError { message: "--use-theme requires system, light or dark" } }
             flags.theme = value.clone()
         }
         "--thinking" => {
@@ -224,7 +224,7 @@ priv fn value_flag(flag: str, value: str, mut opts: piwire.Options, mut flags: F
         "--max-tokens" => flags.max_tokens = .Some(number(flag, value)?)
         "--timeout-ms" => flags.timeout_ms = .Some(number(flag, value)?)
         "--retries" => flags.retries = .Some(number(flag, value)?)
-        "--theme" => fail UsageError { message: "--theme files are not supported. Use --use-theme light or dark." }
+        "--theme" => fail UsageError { message: "--theme files are not supported. Use --use-theme system, light or dark." }
         "--export" => fail UsageError { message: "$flag is not supported by this build" }
         _ => fail UsageError { message: "Unknown option: ${std.text.escape_term_hazards(flag)}. See --help." }
     }

@@ -1,7 +1,7 @@
 // Linux/WSL console and the common run loop for print, JSON, TUI and duplex RPC.
 namespace pi
 
-priv fn version() -> str { "pi-blood 0.1.2 (Pi v1.12.0)" }
+priv fn version() -> str { "pi-blood 0.1.3 (Pi v1.12.0)" }
 
 priv fn report(reason: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("pi-blood: $reason")
@@ -112,6 +112,7 @@ priv fn launch() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys
     if terminal {
         app.pane = probe_pane()
         app.branch = display_branch(app.opts.cwd)
+        app.skipped_resources = !app.opts.trusted && skipped_project_resources(app.opts.cwd, app.home)
         let indexed = !use_rgb(app.opts)
         let main_buffer: piui.MainBuffer = if app.pane.exclusive { .Exclusive }
             else if app.pane.reflows || reflowing_terminal() { .Reflow } else { .Shared }

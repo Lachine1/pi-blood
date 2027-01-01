@@ -1,0 +1,83 @@
+namespace piui
+
+test "system colors handle light, near-midpoint and indexed backgrounds without a full palette" {
+    let mid = system_palette(ColorReport { background: .Some(Rgb { r: 118, g: 118, b: 118 }) }, false)
+    assert mid.light && mid.off == "38;2;48;51;53" && mid.text == "38;2;0;0;0"
+    let inputs = ColorReport { background: .Some(Rgb { r: 255, g: 255, b: 255 }) }
+    let rgb = system_palette(inputs, false)
+    assert rgb.light && rgb.dim == "38;2;146;155;160" && rgb.user_bg == "48;2;237;241;243"
+    let indexed = system_palette(inputs, true)
+    assert indexed.indexed && indexed.dim == "38;5;103" && indexed.user_bg == "48;5;255"
+    assert indexed.red == "38;5;161" && indexed.high == "38;5;146"
+}
+
+test "only a requested OSC color reply may set a slot; malformed input cannot become terminal output" {
+    let state = ColorReport {}
+    color_reply(mut state, "\x1b]4;2;rgb:f/0/0\x07")
+    assert state.slots.is_empty()
+    state.requested = true
+    for seq in ["\x1b]4;16;#ff00ff\x07", "\x1b]4;1;#猫猫\x07", "\x1b]4;-1;rgb:0/1/2\x07", "\x1b]4;1;rgb:zz/ff/00\x07"] {
+        color_reply(mut state, seq)
+    }
+    assert state.slots.is_empty()
+    color_reply(mut state, "\x1b]4;2;rgb:f/0/0\x07")
+    color_reply(mut state, "\x1b]4;2;#000000\x07")
+    assert state.slots.len() == 1 && state.slots.get(2)?.r == 255
+    color_reply(mut state, "\x1b[?62;1;2c")
+    color_reply(mut state, "\x1b]11;#abcdef\x07")
+    assert state.background.is_none()
+}
+
+// A palette reported via OSC 4 (the Windows Terminal Campbell scheme). These
+// expectations come from generateSystemThemeColors in the pinned Pi source.
+priv fn campbell() -> str {
+    let slots = ["0c0c0c", "c50f1f", "13a10e", "c19c00", "0037da", "881798", "3a96dd", "cccccc",
+        "767676", "e74856", "16c60c", "f9f1a5", "3b78ff", "b4009e", "61d6d6", "f2f2f2"]
+    let reports = "\x1b]10;rgb:cccc/cccc/cccc\x1b\\\x1b]11;rgb:0c0c/0c0c/0c0c\x07"
+    for i in 0..slots.len() { reports.push("\x1b]4;$i;#${slots[i]}\x1b\\") }
+    reports.push("\x1b[?1;2c")
+    reports
+}
+
+test "system colors follow terminal OSC replies and repaint already drawn rows" {
+    let s = init("~", "offline", "fullscreen")
+    set_theme(mut s, "system")
+    set_startup(mut s, Startup { skills: ["beta", "alpha"] })
+    let start = draw(mut s, 188, 49)
+    assert start.contains("\x1b]10;?\x07") && start.contains("\x1b]4;15;?\x07")
+    assert start.contains("\x1b[2mv1.12.0") && start.contains("\x1b[38;5;3m[Skills]")
+    let reports = campbell()
+    for i in 0..reports.len() { assert feed(mut s, reports[i..i + 1]).is_empty() }
+    let next = draw(mut s, 188, 49)
+    assert next.contains("\x1b[38;2;126;126;126mv1.12.0")
+    assert next.contains("\x1b[38;2;156;156;156m interrupt")
+    assert next.contains("\x1b[38;2;188;152;0m[Skills]")
+    assert next.contains("\x1b[38;2;107;107;107m─")
+    assert next.contains("  alpha, beta") && !next.contains("\x1b]")
+    assert draw(mut s, 188, 49).is_empty()
+    observe(mut s, r#"{"type":"message_end","message":{"role":"user","content":"/help"}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Rejected"}}"#)
+    let failed = draw(mut s, 188, 49)
+    assert failed.contains("\x1b[48;2;26;40;71m /help") && failed.contains("\x1b[38;2;241;109;101mError: Rejected")
+    assert feed(mut s, "final\r") == ["submit:final"]
+    reset_session(mut s, "/dir", "another")
+    assert !draw(mut s, 90, 29).contains("\x1b]")
+    assert s.colors.dim == "38;2;126;126;126"
+    set_theme(mut s, "dark")
+    assert draw(mut s, 90, 29).contains("38;2;126;136;142mv1.12.0")
+}
+
+test "a partial reply, interleaved edits, an invalid color and an unanswered probe never become input" {
+    let s = init("/dir", "local", "regular")
+    set_theme(mut s, "system")
+    let _ = draw(mut s, 80, 28)
+    assert feed(mut s, "ab\x1b]10;#cccccc\x07\x1b]11;rgb:0c/0c/0c\x1b\\c\x1b]4;9;#not-a-color\x07\x1b[?1;2c").is_empty()
+    assert draw(mut s, 80, 28).contains("38;2;118;128;134mv1.12.0")
+    assert s.colors.user_bg == "48;2;28;44;52"
+    assert feed(mut s, "d\r") == ["submit:abcd"]
+    assert feed(mut s, "\x1b[200~x\x1b]11;#ffffff\x07y\x1b[201~\r") == ["submit:xy"]
+    assert s.colors.dim == "38;2;118;128;134"
+    set_theme(mut s, "light")
+    assert feed(mut s, campbell()).is_empty()
+    assert s.colors.light && s.colors.dim == "38;2;135;144;149"
+}

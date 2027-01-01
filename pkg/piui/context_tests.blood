@@ -1,0 +1,36 @@
+namespace piui
+
+test "estimate only missing context and retain measured usage across errors" {
+    let s = init("~", "local", "fullscreen")
+    observe(mut s, r#"{"type":"model_changed","model":{"id":"local","contextWindow":10000,"reasoning":false}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"system","content":"","sections":{"one":"1234","two":"猫🐈"},"toolsAdded":[]}}"#)
+    observe(mut s, r#"{"type":"message_start","message":{"role":"user","content":"draft"}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"user","content":"draft"}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"unavailable","usage":{"totalTokens":0}}}"#)
+    // UTF-16 code units: ceil((4 + 3 + 2) / 4) + ceil(5 / 4).
+    assert s.stats.latest == 5
+    assert s.stats.input == 0 && s.stats.output == 0
+    observe(mut s, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":980,"input":900,"output":80}}}"#)
+    assert s.stats.latest == 980
+    observe(mut s, r#"{"type":"message_end","message":{"role":"bashExecution","command":"never send this","output":"local","excludeFromContext":true}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"猫🐈"}]}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"unavailable","usage":{"totalTokens":0}}}"#)
+    assert s.stats.latest == 981 && s.stats.input == 900 && s.stats.output == 80
+}
+
+test "the suggestion follows the first permanent live failure, not replay, retry or cancellation" {
+    let s = init("~", "local", "fullscreen")
+    let failure = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Provider HTTP 401"}}"#
+    observe(mut s, failure)
+    observe(mut s, r#"{"type":"agent_start"}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Provider HTTP 429"}}"#)
+    observe(mut s, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Request cancelled"}}"#)
+    assert !draw(mut s, 100, 40).contains("use /bug")
+    observe(mut s, failure)
+    assert draw(mut s, 100, 40).contains("use /bug")
+    observe(mut s, failure)
+    let _ = draw(mut s, 100, 40)
+    let rows = clean(std.text.join(s.viewport.frame, "\n"))
+    assert rows.split("use /bug").len() == 2
+    assert rows.contains("Error: Provider HTTP 401\n If this looks like a pi bug")
+}

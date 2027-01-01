@@ -97,7 +97,10 @@ def exercise(cli, root, mode, count):
             assert text.count("v1.12.0") == 1, (stage, "header replayed or lost")
         assert text.count("Active draft 猫") == 1, (mode, stage, "draft replayed or lost")
         assert text.count("FILE-VTE-OK") == int(answered), (mode, stage, "wrong reply count")
-        assert text.count("0.0%/128k") == 1, (mode, stage, "stale footer")
+        # No synthetic billing in the offline fixture. On a completed turn
+        # Pi estimates context from the committed system, user and tool data.
+        assert text.count("%/128k (auto)") == 1, (mode, stage, "stale footer")
+        assert ("0.0%/128k (auto)" in text) == (not answered), (mode, stage, "context estimate")
         assert terminal.get_cursor_position().column == (0 if answered else 15)
 
     try:

@@ -95,6 +95,9 @@ def links():
     area(ca,'pi/display','pkg/pi/display_tests.blood',cases='footer-width')
     area(ca,'piui/transcript','tests/render_compare.py','core/tools/renderers/read')
     area(ca,'piui/rich','pkg/piui/rendering_tests.blood','modes/interactive/theme/theme')
+    area(ca,'piui/system','pkg/piui/system_tests.blood','modes/interactive/theme/system-theme','system-theme')
+    area(ca,'piui/terminal_colors','tests/vte_startup.py','modes/interactive/theme/theme-controller','theme-controller')
+    area(ca,'pi/commands','tests/startup_compare.py','core/slash-commands')
     area('mcp','pimcp/client','pkg/pimcp/client_tests.blood','client protocol/jsonrpc','client')
     area('mcp','pimcp/config','pkg/pimcp/tools_tests.blood','config','config')
     area('mcp','pimcp/content','pkg/pimcp/tools_tests.blood','model-content output-limit protocol/content','model-content output-limit')
@@ -107,6 +110,8 @@ def links():
     area('tui','piui/draw','tests/render_compare.py','tui tui-alt-screen','tui-alt-screen tui-render')
     area('tui','piui/draw','tests/terminal_scroll.py','tui-main-screen')
     area('tui','piui/rich','tests/render_compare.py','colors')
+    area('tui','piui/oklab','pkg/piui/system_tests.blood','oklab','colors')
+    area('tui','piui/terminal_colors','pkg/piui/system_tests.blood','terminal-colors','terminal-colors')
     area('tui','piui/cells','pkg/piui/terminal_tests.blood',cases='wrap-ansi')
     area('tui','pi/input','tests/term.py','terminal','terminal exit-restore')
     return records

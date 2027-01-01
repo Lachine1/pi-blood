@@ -100,6 +100,7 @@ priv fn add_markdown(mut items: Discovery, path: str, raw: str) {
 // paths relative to that scope, never as extra sources to walk.
 priv struct ResourceRules {
     priv root: str = ""
+    priv agents: bool = false
     priv globs: Vec<str> = []
     priv enabled: Vec<str> = []
     priv disabled: Vec<str> = []
@@ -174,8 +175,9 @@ priv fn resource_enabled(rules: ResourceRules, path: str) -> bool {
     !glob_excluded(rules, path) && (dir.is_empty() || !glob_excluded(rules, dir))
 }
 
-// A SKILL.md is a leaf. Other Markdown files are only considered at the
-// top level. Prompt directories are never traversed recursively.
+// A SKILL.md is a leaf. Pi accepts other Markdown at the root of its
+// own skills folder, but only below the root in .agents/skills. Prompt
+// directories are never traversed recursively.
 priv fn discover(mut items: Discovery, path: str, depth: u64, explicit: bool, rules: ResourceRules) needs { std.sys.Fs } fails { UsageError } {
     if depth > 32 { return }
     let stat = std.sys.Fs.stat(path) catch {
@@ -213,7 +215,8 @@ priv fn discover(mut items: Discovery, path: str, depth: u64, explicit: bool, ru
             discover(mut items, child, depth + 1, false, rules)?
             return
         }
-        if (depth == 0 && entry.kind is .File && entry.name.ends_with(".md")) || (items.skill && entry.kind is .Dir) {
+        let markdown_here = if rules.agents { depth > 0 } else { depth == 0 }
+        if (markdown_here && entry.kind is .File && entry.name.ends_with(".md")) || (items.skill && entry.kind is .Dir) {
             paths.push(child)
         }
     }
@@ -239,6 +242,19 @@ priv fn discover_scope(mut items: Discovery, root: str, entries: Vec<str>, home:
     }
 }
 
+// .agents has its own override base. Never use user settings paths as
+// extra search roots here; discover_scope has already resolved those.
+priv fn discover_agents(mut items: Discovery, dir: str, entries: Vec<str>, home: str) needs { std.sys.Fs } fails { UsageError } {
+    if dir.is_empty() || !std.path.is_abs(dir) { return }
+    let root = std.path.join(dir, ".agents")
+    let skills = std.path.join(root, "skills")
+    if !((try std.sys.Fs.lstat(root)) is .Ok(parent) && parent.kind is .Dir) { return }
+    if !((try std.sys.Fs.lstat(skills)) is .Ok(child) && child.kind is .Dir) { return }
+    let rules = resource_rules(root, entries, home)
+    rules.agents = true
+    discover(mut items, skills, 0, false, rules)?
+}
+
 priv fn collect(opts: piwire.Options, cfg: Settings, paths: Vec<str>, skill: bool) -> Discovery needs { std.sys.Fs } fails { UsageError } {
     let items = Discovery { skill }
     // Explicit paths work even when automatic discovery has been switched off.
@@ -253,14 +269,14 @@ priv fn collect(opts: piwire.Options, cfg: Settings, paths: Vec<str>, skill: boo
     if skill {
         for dir in cfg.ancestors {
             if dir == cfg.home { continue }
-            let agents = std.path.join(dir, ".agents")
-            if (try std.sys.Fs.stat(agents)) is .Ok(st) && st.kind is .Dir {
-                let rules = resource_rules(agents, project, cfg.home)
-                discover(mut items, std.path.join(agents, "skills"), 0, false, rules)?
-            }
+            discover_agents(mut items, dir, project, cfg.home)?
         }
     }
-    discover_scope(mut items, opts.agent_dir, string_list(cfg.user, key)?, cfg.home, false)?
+    let user = string_list(cfg.user, key)?
+    discover_scope(mut items, opts.agent_dir, user, cfg.home, false)?
+    // Global user skills are trusted independently of the current project,
+    // even when launched at HOME. Earlier scopes retain name precedence.
+    if skill { discover_agents(mut items, cfg.home, user, cfg.home)? }
     items
 }
 
@@ -358,9 +374,15 @@ priv fn resources(mut opts: piwire.Options, flags: Flags, cfg: Settings) needs {
         if !context.is_empty() { append.push(context) }
     }
     let skills = collect(opts, cfg, flags.skills, true)?
-    let visible = skill_text(skills, opts.tools)
-    if !visible.is_empty() { append.push(visible) }
     opts.append_system = std.text.join(append, "\n\n")
+    // Preserve the combined string for picli callers, but remember the exact
+    // boundary. Never parse a tag out of user-supplied Markdown to find it.
+    let visible = skill_text(skills, opts.tools)
+    if !visible.is_empty() {
+        if !opts.append_system.is_empty() { opts.append_system.push("\n\n") }
+        opts.skills_start = .Some(opts.append_system.len())
+        opts.append_system.push(visible)
+    }
     opts.skills = skills.records
     let templates = collect(opts, cfg, flags.templates, false)?
     opts.templates = templates.records

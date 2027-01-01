@@ -337,6 +337,7 @@ priv fn resolve_model(mut opts: piwire.Options, flags: Flags, cfg: Settings) nee
     check_base(chosen.base_url)?
     opts.provider = chosen.provider.clone()
     opts.model = chosen.id.clone()
+    opts.model_name = chosen.name.clone()
     opts.api = chosen.api.clone()
     opts.base_url = chosen.base_url.clone()
     opts.thinking = model_thinking(chosen, cfg, flags)

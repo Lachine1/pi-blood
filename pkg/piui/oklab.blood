@@ -1,0 +1,190 @@
+// Pi v1.12.0, packages/tui/src/{oklab,colors}.ts. OKHSL is based on
+// Björn Ottosson's reference implementation, Copyright (c) 2021 Björn
+// Ottosson, MIT. See NOTICE.md and https://bottosson.github.io/posts/colorpicker/.
+namespace piui
+
+@derive(Copy, Eq)
+priv struct Rgb { r: u64, g: u64, b: u64 }
+
+@derive(Copy)
+priv struct Lab { l: f64, a: f64, b: f64 }
+
+// A unit direction in the OKLab a,b plane avoids a round trip through
+// degrees for each token derived from the same ANSI slot.
+@derive(Copy)
+priv struct Hue { a: f64, b: f64 }
+
+@derive(Copy)
+priv struct Pigment {
+    hue: Hue
+    lightness: f64
+    saturation: f64
+    chroma: f64
+}
+
+priv fn sq(x: f64) -> f64 { x * x }
+priv fn cube(x: f64) -> f64 { x * x * x }
+
+priv fn linear(c: u64) -> f64 {
+    let x = c.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn encode_channel(c: f64) -> u64 {
+    let x = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }
+    (x.clamp(0.0, 1.0) * 255.0).round().to_u64()
+}
+
+priv fn oklab(rgb: Rgb) -> Lab {
+    let r = linear(rgb.r)
+    let g = linear(rgb.g)
+    let b = linear(rgb.b)
+    let l = (0.4122214694707629 * r + 0.5363325372617349 * g + 0.0514459932675022 * b).cbrt()
+    let m = (0.2119034958178251 * r + 0.6806995506452344 * g + 0.1073969535369405 * b).cbrt()
+    let s = (0.0883024591900564 * r + 0.2817188391361215 * g + 0.6299787016738222 * b).cbrt()
+    Lab {
+        l: 0.210454268309314 * l + 0.793617774702305 * m - 0.0040720430116193 * s
+        a: 1.9779985324311684 * l - 2.42859224204858 * m + 0.450593709617411 * s
+        b: 0.0259040424655478 * l + 0.7827717124575296 * m - 0.8086757549230774 * s
+    }
+}
+
+priv fn hsl_lightness(l: f64) -> f64 {
+    let k = (1.0 + 0.206) / (1.0 + 0.03)
+    let x = k * l - 0.206
+    0.5 * (x + (x * x + 4.0 * 0.03 * k * l).sqrt())
+}
+
+priv fn lab_lightness(l: f64) -> f64 {
+    let k = (1.0 + 0.206) / (1.0 + 0.03)
+    (l * l + 0.206 * l) / (k * (l + 0.03))
+}
+
+priv fn slopes(h: Hue) -> (f64, f64, f64) {
+    (0.3963377773761749 * h.a + 0.2158037573099136 * h.b,
+     -0.1055613458156586 * h.a - 0.0638541728258133 * h.b,
+     -0.0894841775298119 * h.a - 1.2914855480194092 * h.b)
+}
+
+// LMS to linear sRGB. The same matrix applies to the derivatives below.
+priv fn channel(i: u64, l: f64, m: f64, s: f64) -> f64 {
+    match i {
+        0 => 4.0767416360759583 * l - 3.3077115392580629 * m + 0.2309699031821043 * s
+        1 => -1.2684379732850315 * l + 2.6097573492876882 * m - 0.341319376002657 * s
+        _ => -0.0041960761386756 * l - 0.7034186179359362 * m + 1.7076146940746117 * s
+    }
+}
+
+priv fn components(h: Hue, light: f64, chroma: f64) -> (f64, f64, f64) {
+    let (a, b, c) = slopes(h)
+    let l = cube(light + a * chroma)
+    let m = cube(light + b * chroma)
+    let s = cube(light + c * chroma)
+    (channel(0, l, m, s), channel(1, l, m, s), channel(2, l, m, s))
+}
+
+priv fn srgb(v: (f64, f64, f64)) -> Rgb {
+    Rgb { r: encode_channel(v.0), g: encode_channel(v.1), b: encode_channel(v.2) }
+}
+
+priv fn in_gamut(v: (f64, f64, f64)) -> bool {
+    v.0 >= -1e-7 && v.1 >= -1e-7 && v.2 >= -1e-7 && v.0 <= 1.0000001 && v.1 <= 1.0000001 && v.2 <= 1.0000001
+}
+
+// Lower the chroma along a fixed hue until all three channels fit sRGB.
+priv fn gamut_mapped(h: Hue, light: f64, cap: f64) -> Rgb {
+    let direct = components(h, light, cap)
+    if in_gamut(direct) { return srgb(direct) }
+    let low = 0.0
+    let high = cap
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0
+        if in_gamut(components(h, light, mid)) { low = mid } else { high = mid }
+    }
+    srgb(components(h, light, low))
+}
+
+// One Halley step for the red, green or blue channel reaching the lower
+// or upper gamut boundary at fixed lightness and hue.
+priv fn gamut_step(i: u64, h: Hue, light: f64, chroma: f64, upper: bool) -> f64 {
+    let (a, b, c) = slopes(h)
+    let l = light + chroma * a
+    let m = light + chroma * b
+    let s = light + chroma * c
+    let value = channel(i, cube(l), cube(m), cube(s)) - (if upper { 1.0 } else { 0.0 })
+    let d = channel(i, 3.0 * a * sq(l), 3.0 * b * sq(m), 3.0 * c * sq(s))
+    let dd = channel(i, 6.0 * sq(a) * l, 6.0 * sq(b) * m, 6.0 * sq(c) * s)
+    let u = d / (d * d - 0.5 * value * dd)
+    if upper && (!u.is_finite() || u < 0.0) { return 1e12 }
+    -value * u
+}
+
+priv fn cusp(h: Hue) -> (f64, f64) {
+    let a = h.a
+    let b = h.b
+    let (index, fit): (u64, f64) = if -1.8817031 * a - 0.80936501 * b > 1.0 {
+        (0, 1.19086277 + 1.76576728 * a + 0.59662641 * b + 0.75515197 * a * a + 0.56771245 * a * b)
+    } else if 1.8144408 * a - 1.19445267 * b > 1.0 {
+        (1, 0.73956515 - 0.45954404 * a + 0.08285427 * b + 0.12541073 * a * a - 0.14503204 * a * b)
+    } else {
+        (2, 1.35733652 - 0.00915799 * a - 1.1513021 * b - 0.50559606 * a * a + 0.00692167 * a * b)
+    }
+    let sat = fit + gamut_step(index, h, 1.0, fit, false)
+    let (r, g, blue) = components(h, 1.0, sat)
+    let light = (1.0 / r.max(g).max(blue)).cbrt()
+    (light, light * sat)
+}
+
+// Chroma at the OKHSL zero-end slope, the 80% knee, and saturation 1.
+priv fn stops(h: Hue, l: f64) -> (f64, f64, f64) {
+    let (peak, chroma) = cusp(h)
+    let top = if l <= peak { chroma * l / peak } else {
+        let t = chroma * (l - 1.0) / (peak - 1.0)
+        let step = gamut_step(0, h, l, t, true).min(gamut_step(1, h, l, t, true)).min(gamut_step(2, h, l, t, true))
+        t + step
+    }
+    let k = top / (l * chroma / peak).min((1.0 - l) * chroma / (1.0 - peak))
+    let a = h.a
+    let b = h.b
+    let mid_s = 0.11516993 + 1.0 / (7.4477897 + 4.1590124 * b + a * (-2.19557347 + 1.75198401 * b +
+        a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))))
+    let mid_t = 0.11239642 + 1.0 / (1.6132032 - 0.68124379 * b + a * (0.40370612 + 0.90148123 * b +
+        a * (-0.27087943 + 0.6122399 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))))
+    let mid = 0.9 * k * (1.0 / (1.0 / sq(sq(l * mid_s)) + 1.0 / sq(sq((1.0 - l) * mid_t)))).sqrt().sqrt()
+    let base = (1.0 / (1.0 / sq(l * 0.4) + 1.0 / sq((1.0 - l) * 0.8))).sqrt()
+    (base, mid, top)
+}
+
+priv fn pigment(rgb: Rgb) -> Pigment {
+    let lab = oklab(rgb)
+    let c = lab.a.hypot(lab.b)
+    let tone = hsl_lightness(lab.l)
+    if c < 1e-9 || tone <= 0.0 || tone >= 1.0 {
+        return Pigment { hue: Hue { a: 1.0, b: 0.0 }, chroma: c, lightness: tone, saturation: 0.0 }
+    }
+    let h = Hue { a: lab.a / c, b: lab.b / c }
+    let (base, mid, top) = stops(h, lab.l)
+    let saturation = if c < mid {
+        let k = 0.8 * base
+        0.8 * c / (k + (1.0 - k / mid) * c)
+    } else {
+        let k = 0.2 * sq(mid) * sq(1.25) / base
+        0.8 + 0.2 * (c - mid) / (k + (1.0 - k / (top - mid)) * (c - mid))
+    }
+    Pigment { hue: h, chroma: c, lightness: tone, saturation: saturation.clamp(0.0, 1.0) }
+}
+
+priv fn ok_color(h: Hue, sat: f64, light: f64) -> Rgb {
+    if light <= 0.0 || light >= 1.0 || sat <= 0.0 { return srgb(components(h, light, 0.0)) }
+    let (base, mid, top) = stops(h, light)
+    let c = if sat < 0.8 {
+        let t = 1.25 * sat
+        let k = 0.8 * base
+        t * k / (1.0 - (1.0 - k / mid) * t)
+    } else {
+        let t = 5.0 * (sat - 0.8)
+        let k = 0.2 * sq(mid) * sq(1.25) / base
+        mid + t * k / (1.0 - (1.0 - k / (top - mid)) * t)
+    }
+    srgb(components(h, light, c))
+}

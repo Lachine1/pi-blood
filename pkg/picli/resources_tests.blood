@@ -1,5 +1,35 @@
 namespace picli
 
+test "user .agents skills are independent of project trust and respect discovery switches" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Fs.make_dir_all("/user/.agents/skills/a")?
+        std.sys.Fs.make_dir_all("/user/.agents/skills/nested")?
+        std.sys.Fs.make_dir_all("/src/.agents/skills/other")?
+        std.sys.write_text("/user/.agents/skills/a/SKILL.md", "---\ndescription: Global help\n---\nAsk me")?
+        std.sys.write_text("/user/.agents/skills/a/ignored.md", "---\nname: hidden\ndescription: Hidden\n---\n")?
+        std.sys.write_text("/user/.agents/skills/README.md", "---\nname: loose\ndescription: Loose\n---\n")?
+        std.sys.write_text("/user/.agents/skills/nested/extra.md", "---\nname: extra\ndescription: Extra\n---\nBody")?
+        std.sys.write_text("/src/.agents/skills/other/SKILL.md", "---\ndescription: Project only\n---\nLocal")?
+        for cwd in ["/src", "/user"] {
+            let opts = parse(["--no-approve"], cwd)
+            assert opts.error.is_empty() && opts.skills.len() == 2
+            assert opts.append_system.starts_with("<skills>") && opts.skills_start == .Some(0)
+            assert opts.append_system.contains("Global help") && opts.append_system.contains("Extra")
+            assert !opts.append_system.contains("Project only") && !opts.append_system.contains("Ask me")
+            assert expand(opts, "/skill:a").contains("Ask me")
+            assert parse(["--no-skills"], cwd).skills.is_empty()
+        }
+        assert parse(["--approve"], "/user").skills.len() == 2
+        assert parse(["--approve"], "/src").skills.len() == 3
+        std.sys.Fs.make_dir_all("/user/.pi-blood/agent/skills/a")?
+        std.sys.write_text("/user/.pi-blood/agent/skills/a/SKILL.md", "---\ndescription: Higher priority\n---\nReplaced")?
+        std.sys.write_text("/user/.pi-blood/agent/settings.json", r#"{"skills":["!skills/nested/**"]}"#)?
+        let preferred = parse([], "/src")
+        assert preferred.skills.len() == 1 && expand(preferred, "/skill:a").contains("Replaced")
+    }
+}
+
 test "picli: UTF-8 file arguments precede positional prompt and stdin stays with the caller" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/user")

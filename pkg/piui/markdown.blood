@@ -140,7 +140,7 @@ priv fn markdown(mut lines: Vec<str>, text: str, width: u64, base: str, bg: str,
             while heading < raw.len() && raw.byte(heading) == '#' { heading += 1 }
             let marker = list_marker(raw)
             if heading > 0 && heading <= 6 && heading < raw.len() && raw.byte(heading) == ' ' {
-                let style = if heading == 1 { "1;4;${colors.yellow}" } else { "1;${colors.yellow}" }
+                let style = if heading == 1 { "1;4;${colors.heading}" } else { "1;${colors.heading}" }
                 if heading > 2 { put(mut line, raw[..heading + 1], style) }
                 inline_text(mut line, raw[heading + 1..], style, 0, colors)
                 space = true

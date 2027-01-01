@@ -1,0 +1,221 @@
+// Built-in "system" theme. Matches the Pi 1.12.0 contrast levels for the
+// tokens used by this renderer (interactive/theme/system-theme.ts). Compute
+// it on terminal color changes, never on each edit or animation frame.
+namespace piui
+
+@derive(Copy)
+priv struct Family {
+    slot: u64
+    degrees: f64
+    floor: f64
+    peak: f64
+}
+
+priv const NEUTRAL: Family = Family { slot: 8, degrees: 231.49, floor: 0.02, peak: 0.08 }
+priv const BLUE: Family = Family { slot: 4, degrees: 231.49, floor: 0.1, peak: 0.68 }
+priv const GREEN: Family = Family { slot: 2, degrees: 158.68, floor: 0.1, peak: 0.76 }
+priv const RED: Family = Family { slot: 1, degrees: 20.0, floor: 0.1, peak: 0.92 }
+priv const YELLOW: Family = Family { slot: 3, degrees: 82.36, floor: 0.5, peak: 1.0 }
+priv const VIOLET: Family = Family { slot: 5, degrees: 295.0, floor: 0.2, peak: 0.6 }
+priv const ORANGE: Family = Family { slot: 2, degrees: 52.0, floor: 0.12, peak: 0.85 }
+priv const CYAN: Family = Family { slot: 6, degrees: 202.43, floor: 0.1, peak: 0.74 }
+
+priv fn luminance(c: Rgb) -> f64 {
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+priv fn contrast(first: Rgb, second: Rgb) -> f64 {
+    let a = luminance(first)
+    let b = luminance(second)
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+priv fn light_screen(bg: Rgb, fg: Option<Rgb>) -> bool {
+    let white = 1.05 / (luminance(bg) + 0.05)
+    let black = (luminance(bg) + 0.05) / 0.05
+    if fg is .Some(text) {
+        let distance = oklab(text).l - oklab(bg).l
+        if distance.abs() > 0.05 && (if distance > 0.0 { white } else { black }) >= 4.5 { return distance < 0.0 }
+    }
+    black > white
+}
+
+priv fn saturation(family: Family, tone: f64) -> f64 {
+    let edge = std.f64.exp(-2.0)
+    let bell = ((-8.0 * sq(tone - 0.5)).exp() - edge) / (1.0 - edge)
+    family.floor + (family.peak - family.floor) * bell
+}
+
+priv fn anchored(source: Pigment, family: Family, light: f64) -> Rgb {
+    let original = saturation(family, source.lightness)
+    let weight = (saturation(family, hsl_lightness(light)) / original).min(1.0)
+    let c = ok_color(source.hue, source.saturation * weight, light)
+    let limit = source.chroma * weight
+    let lab = oklab(c)
+    // A pastel slot should not gain chroma just because the new lightness
+    // allows a larger sRGB gamut at the same saturation.
+    if lab.a.hypot(lab.b) <= limit { c } else { gamut_mapped(source.hue, lab.l, limit) }
+}
+
+priv struct Scheme {
+    background: Rgb
+    foreground: Option<Rgb>
+    slots: Vec<Pigment> = []
+    light: bool
+    indexed: bool
+    relax: f64 = 0.0
+}
+
+priv fn shade(s: Scheme, family: Family, light: f64) -> Rgb {
+    if s.slots.len() == 16 { return anchored(s.slots[family.slot], family, light) }
+    let (b, a) = (family.degrees * std.f64.PI / 180.0).sin_cos()
+    ok_color(Hue { a, b }, saturation(family, hsl_lightness(light)), light)
+}
+
+// Near mid-gray, relax the strongest targets toward the readable floor
+// first (0..1), then all targets toward their underlying surfaces (1..2).
+priv fn relaxed_target(s: Scheme, level: Level, l: f64) -> f64 {
+    let direct = target_curve(level, s.light, l)
+    if s.relax == 0.0 { return direct ?? -1.0 }
+    let end = if s.light { 0.0 } else { 1.0 }
+    let floor = if s.light { Level.Subtle } else { Level.Readable }
+    let delta = (direct ?? end) - l
+    let base = (target_curve(floor, s.light, l) ?? end) - l
+    if delta.abs() > base.abs() { delta -= (delta - base) * s.relax.min(1.0) }
+    l + delta * (1.0 - (s.relax - 1.0).max(0.0))
+}
+
+priv fn stronger(s: Scheme, a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || a < 0.0 || a > 1.0 || b < 0.0 || b > 1.0 { return -1.0 }
+    if s.light { a.min(b) } else { a.max(b) }
+}
+
+priv fn required_tone(s: Scheme, level: Level, backgrounds: [Rgb]) -> f64 {
+    let result = if s.light { 1.0 } else { 0.0 }
+    for c in backgrounds { result = stronger(s, result, relaxed_target(s, level, oklab(c).l)) }
+    result
+}
+
+priv fn panel(s: Scheme, f: Family, target: f64) -> Rgb {
+    let extreme = if s.light { Rgb { r: 0, g: 0, b: 0 } } else { Rgb { r: 255, g: 255, b: 255 } }
+    let c = shade(s, f, target)
+    if contrast(extreme, c) >= 4.5 { return c }
+    let low = oklab(s.background).l
+    let high = target
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0
+        if contrast(extreme, shade(s, f, mid)) >= 4.5 { low = mid } else { high = mid }
+    }
+    shade(s, f, low)
+}
+
+priv fn readable_on(c: Rgb, backgrounds: [Rgb]) -> bool {
+    for bg in backgrounds { if contrast(c, bg) < 4.5 { return false } }
+    true
+}
+
+priv fn text_color(s: Scheme, target: f64, backgrounds: [Rgb]) -> str {
+    let c = shade(s, NEUTRAL, target)
+    if s.foreground is .Some(fg) {
+        let need = required_tone(s, .Emphasis, backgrounds)
+        if need >= 0.0 && need <= 1.0 {
+            let l = oklab(fg).l
+            if (s.light && l <= need) || (!s.light && l >= need) { return "" }
+            c = anchored(pigment(fg), NEUTRAL, need)
+        }
+    }
+    if !readable_on(c, backgrounds) {
+        let ink = pigment(c)
+        let low = ink.lightness
+        let high = if s.light { 0.0 } else { 1.0 }
+        for _ in 0..20 {
+            let mid = (low + high) / 2.0
+            let candidate = ok_color(ink.hue, ink.saturation, lab_lightness(mid))
+            if readable_on(candidate, backgrounds) { high = mid } else { low = mid }
+        }
+        c = ok_color(ink.hue, ink.saturation, lab_lightness(high))
+    }
+    sgr(c, s.indexed, false)
+}
+
+priv fn ink_color(s: Scheme, family: Family, tone: f64) -> str {
+    sgr(shade(s, family, tone), s.indexed, false)
+}
+
+priv fn solve(s: Scheme) -> Option<Palette> {
+    let base = s.background
+    let l = oklab(base).l
+    let target = relaxed_target(s, .Panel, l)
+    if target < 0.0 || target > 1.0 { return .None }
+    let user = panel(s, BLUE, target)
+    let custom = panel(s, VIOLET, target)
+    let waiting = panel(s, NEUTRAL, target)
+    let success = panel(s, GREEN, target)
+    let failure = panel(s, RED, target)
+    let tools = [waiting, success, failure]
+    let panels = [base, user, custom, waiting, success, failure]
+    let muted = required_tone(s, .Readable, panels)
+    let dim = required_tone(s, .Subtle, panels)
+    let strong = required_tone(s, .Readable, [base, user, waiting, success, failure])
+    let prose = required_tone(s, .Readable, [base, user, custom])
+    let normal = relaxed_target(s, .Readable, l)
+    let message = relaxed_target(s, .TextOnPanel, oklab(user).l)
+    let tool = required_tone(s, .TextOnPanel, tools)
+    let text = stronger(s, message, relaxed_target(s, .Text, l))
+    let border = [relaxed_target(s, .Thinking0, l), relaxed_target(s, .Thinking1, l),
+        relaxed_target(s, .Thinking2, l), relaxed_target(s, .Thinking3, l), relaxed_target(s, .Thinking4, l),
+        relaxed_target(s, .Thinking5, l), relaxed_target(s, .Thinking6, l)]
+    for t in [muted, dim, strong, prose, normal, message, tool, text] {
+        if t < 0.0 || t > 1.0 || !t.is_finite() { return .None }
+    }
+    for t in border { if t < 0.0 || t > 1.0 || !t.is_finite() { return .None } }
+    let p = palette(s.light, s.indexed)
+    p.text = text_color(s, text, [base, user])
+    p.user_text = text_color(s, message, [user])
+    p.tool_title = text_color(s, tool, tools)
+    p.muted = ink_color(s, NEUTRAL, muted)
+    p.dim = ink_color(s, NEUTRAL, dim)
+    p.violet = ink_color(s, VIOLET, strong)
+    p.blue = ink_color(s, BLUE, prose)
+    p.green = ink_color(s, GREEN, strong)
+    p.red = ink_color(s, RED, strong)
+    p.yellow = ink_color(s, YELLOW, strong)
+    p.heading = ink_color(s, YELLOW, prose)
+    p.thinking = "3;${ink_color(s, NEUTRAL, normal)}"
+    p.user_bg = sgr(user, s.indexed, true)
+    p.tool_bg = sgr(waiting, s.indexed, true)
+    p.success_bg = sgr(success, s.indexed, true)
+    p.failure_bg = sgr(failure, s.indexed, true)
+    p.syntax_string = ink_color(s, ORANGE, muted)
+    p.syntax_variable = ink_color(s, CYAN, muted)
+    p.off = ink_color(s, NEUTRAL, border[0])
+    p.minimal = ink_color(s, Family { slot: 4, degrees: 231.49, floor: 0.08, peak: 0.2 }, border[1])
+    p.low = ink_color(s, Family { slot: 4, degrees: 231.49, floor: 0.2, peak: 0.45 }, border[2])
+    p.medium = ink_color(s, Family { slot: 6, degrees: 263.25, floor: 0.3, peak: 0.6 }, border[3])
+    p.high = ink_color(s, Family { slot: 5, degrees: 295.0, floor: 0.4, peak: 0.75 }, border[4])
+    p.xhigh = ink_color(s, Family { slot: 13, degrees: 337.5, floor: 0.5, peak: 0.85 }, border[5])
+    p.max = ink_color(s, Family { slot: 1, degrees: 20.0, floor: 0.95, peak: 1.0 }, border[6])
+    p.bash = ink_color(s, GREEN, normal)
+    .Some(p)
+}
+
+priv fn system_palette(report: ColorReport, indexed: bool) -> Palette {
+    let .Some(bg) = report.background else { return fallback_colors(indexed) }
+    let s = Scheme { background: bg, foreground: report.foreground, indexed, light: light_screen(bg, report.foreground) }
+    if report.slots.len() == 16 {
+        for i in 0..16 {
+            if report.slots.get_view(i) is .Some(c) { s.slots.push(pigment(c)) }
+        }
+    }
+    if solve(s) is .Some(p) { return p }
+    let low = 0.0
+    let high = 2.0
+    s.relax = high
+    let best = solve(s) ?? fallback_colors(indexed)
+    for _ in 0..20 {
+        s.relax = (low + high) / 2.0
+        if solve(s) is .Some(p) { best = p; high = s.relax }
+        else { low = s.relax }
+    }
+    best
+}

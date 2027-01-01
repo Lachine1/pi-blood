@@ -55,11 +55,11 @@ METRICS = {
 }
 
 
-PREVIOUS_PORT = "pi-blood 0.1.1 (Pi v1.12.0)"
+ARCHIVED_PORTS = ("pi-blood 0.1.1 (Pi v1.12.0)", "pi-blood 0.1.2 (Pi v1.12.0)")
 
 
 def checked_runner(version):
-    # 0.1.1 and 0.1.2 used the same code apart from the expected --version
+    # These releases use the same code apart from the expected --version
     # line. Recreate that single line to verify archived samples without Git.
     source = (ROOT / "benchmarks/run.py").read_bytes()
     pin = f'PORT_VERSION = "{PORT_VERSION}"\n'.encode()
@@ -76,7 +76,7 @@ def validate(data, check_hashes=False):
     if len(data["samples"]) != n * len(WORKLOADS):
         raise ValueError("Incomplete or duplicated run")
     env = data["environment"]
-    if env["pi"] != REF_VERSION or env["blood"] not in (PREVIOUS_PORT, PORT_VERSION):
+    if env["pi"] != REF_VERSION or env["blood"] not in (*ARCHIVED_PORTS, PORT_VERSION):
         raise ValueError("Unexpected versions")
     apps, control = data["app_cpus"], data["control_cpu"]
     allowed = env["logical_cpus_allowed"]

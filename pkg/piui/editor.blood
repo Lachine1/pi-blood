@@ -51,7 +51,7 @@ priv const COMMANDS: [str; 18] = [
     "/clone Clone the current session",
     "/settings Show current settings",
     "/abort Interrupt the current request",
-    "/help Show available commands",
+    "/bug Report a bug to the Pi developers",
     "/clear Clear the current session",
     "/quit Quit Pi",
     "/exit Exit Pi"

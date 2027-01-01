@@ -1,5 +1,17 @@
 namespace pi
 
+test "unbound /help is a real prompt while local shortcuts and /bug stay local" {
+    let app = boundary_app("fullscreen")
+    provide { std.sys.Host } {
+        actions(mut app, "/hotkeys\r/bug\r")
+        assert app.agent.phase == .Idle && app.agent.messages.is_empty()
+        actions(mut app, "/help\r")
+        assert app.agent.phase == .Model
+        let n = app.agent.messages.len()
+        assert n > 0 && piwire.text(app.agent.messages[n - 1]) == "/help"
+    }
+}
+
 priv fn boundary_app(mode: str) -> App {
     let opts = piwire.Options { model: "offline", provider: "portfixture", api: "faux", tui_mode: mode.clone(), cwd: "/test", tools: ["write"] }
     let ui = piui.init(opts.cwd, opts.model, opts.tui_mode)

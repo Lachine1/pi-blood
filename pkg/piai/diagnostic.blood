@@ -1,0 +1,42 @@
+// Optional live terminal diagnostics for an OpenAI-compatible JSON error.
+// Rebuild the small public field set, never return a raw body, request ID,
+// nested payload, URL, server trace, or a credential echoed in a value.
+namespace piai
+
+priv fn display_field(text: str, message: bool, headers: [Header]) -> bool {
+    if text.is_empty() || text.len() > (if message { 256 } else { 64 }) { return false }
+    let lower = std.text.ascii_lower_str(text)
+    for h in headers {
+        let name = std.text.ascii_lower_str(h.name)
+        if !(name is "authorization" | "x-api-key" | "api-key") { continue }
+        let raw = std.text.ascii_lower_str(h.value)
+        let secret = raw.strip_prefix("bearer ") ?? raw.clone()
+        if !secret.is_empty() && lower.contains(secret) { return false }
+    }
+    for marker in ["sk-", "bearer ", "authorization:", "token=", "api_key=", "password", "secret=", "key=", "https:", "http:"] {
+        if lower.contains(marker) { return false }
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alnum(c) || c is '-' | '_' | '.' { continue }
+        if message && (c is ' ' | ',' | ':' | '!' | '?' | '(' | ')' | '\'') { continue }
+        return false
+    }
+    true
+}
+
+priv fn diagnostic_text(status: u64, body: str, headers: [Header]) -> str {
+    if body.is_empty() || body.len() > 4096 || status < 400 || status >= 500 { return "" }
+    let doc = std.json.Value.parse(body) ?? .Null
+    let .Some(error) = doc.get_view("error") else { return "" }
+    if !error.is_object() || error.get_view("message").is_none() { return "" }
+    let fields: Vec<str> = []
+    for key in ["message", "type", "param", "code"] {
+        let .Some(v) = error.get_view(key) else { continue }
+        if key != "message" && v.is_null() { fields.push("\"$key\":null"); continue }
+        let .Some(value) = v.as_str() else { return "" }
+        if !display_field(value, key == "message", headers) { return "" }
+        fields.push("\"$key\":${piwire.quote(value)}")
+    }
+    "$status: {${std.text.join(fields, ",")}}"
+}

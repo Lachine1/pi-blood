@@ -8,7 +8,7 @@ pub struct Options {
     pub print: bool = false
     pub prompt: str = ""
     pub additional_prompts: Vec<str> = []
-    pub theme: str = "dark"
+    pub theme: str = "system"
     pub quiet_startup: str = "none"
     pub verbose: bool = false
     pub true_color: Option<bool> = .None
@@ -20,6 +20,7 @@ pub struct Options {
     pub provider: str = "openai"
     pub api: str = "openai-completions"
     pub model: str = ""
+    pub model_name: str = ""
     pub api_key: str = ""
     pub base_url: str = ""
     pub thinking: str = "off"
@@ -40,6 +41,8 @@ pub struct Options {
     pub offline: bool = false
     pub system: str = ""
     pub append_system: str = ""
+    // Byte offset of the generated <skills> section in append_system.
+    pub skills_start: Option<u64> = .None
     pub tui_mode: str = "fullscreen"
     pub max_turns: u64 = 40
     pub timeout_ms: u64 = 120000

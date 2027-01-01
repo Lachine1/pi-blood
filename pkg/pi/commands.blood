@@ -30,6 +30,7 @@ priv fn change_level(mut app: App, action: str, level: str) -> Reply needs { std
 
 priv fn select_row(mut opts: piwire.Options, item: str) {
     opts.model = piwire.field(item, "id")
+    opts.model_name = piwire.field(item, "name")
     opts.api = piwire.field(item, "api")
     if !opts.explicit_limit { opts.max_tokens = count(item, "maxTokens") }
     let level = piwire.field(item, "thinkingLevel")
@@ -92,9 +93,15 @@ priv fn slash(mut app: App, command: str) needs { std.sys.Fs, std.sys.Clock, std
     let arg = command[sep..].trim()
     if cmd is "/exit" | "/quit" { app.quit = true; return }
     if cmd is "/abort" | "/cancel" { app.interrupt = true; return }
+    // /help is not a built-in in Pi. Like prompt templates it goes through
+    // normal expansion and submission, unless a loaded extension handled it.
     if cmd == "/help" {
-        notice(mut app, "/new   /resume [file or id]   /session   /name NAME   /tree [entry]   /fork ENTRY   /clone   /compact   /export [file]   /model [id]   /thinking LEVEL   /settings   /hotkeys   /abort   /quit")
-        if !app.opts.extensions.is_empty() { notice(mut app, "Extensions: /reload  ${std.text.join(app.host.commands, "  ")}") }
+        if app.host.commands.contains("help") { notice(mut app, "Wait for the current run or press Escape.") }
+        else { begin(mut app, command) }
+        return
+    }
+    if cmd == "/bug" {
+        notice(mut app, "Report a pi-blood issue at https://github.com/Lachine1/pi-blood/issues/new. Include the version and steps to reproduce. No session data sent.")
         return
     }
     if cmd == "/hotkeys" {
@@ -158,7 +165,7 @@ priv fn slash(mut app: App, command: str) needs { std.sys.Fs, std.sys.Clock, std
         }
         _ => {
             if picli.expand(app.opts, command) != command { begin(mut app, command) }
-            else { notice(mut app, "Unknown command: $cmd. Try /help.") }
+            else { notice(mut app, "Unknown command: $cmd. Type / for commands or use /hotkeys.") }
             return
         }
     }

@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #if LIBCURL_VERSION_NUM < 0x075500
 #error "piai needs libcurl >= 7.85.0 (CURLOPT_PROTOCOLS_STR)"
@@ -22,11 +23,12 @@ typedef struct {
     CURLcode result;
 } Transfer;
 
-// Layout matches piai.Meta. No error bodies or header text cross this boundary.
+// Layout matches piai.Meta. Only the TUI can request a JSON client-error body.
 typedef struct {
     uint64_t status;
     int64_t retry_ms;
     int64_t should_retry;
+    uint64_t terminal_diagnostics;
 } Meta;
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -173,6 +175,16 @@ int32_t piai_curl_step(Transfer *t, uint8_t *buffer, size_t cap, Meta *m) {
     m->status = status > 0 ? (uint64_t)status : 0;
     if (status >= 300 && (t->used || t->done)) {
         read_retry(t->easy, m);
+        if (t->done && t->result != CURLE_OK) return -2;
+        // Deliver bounded chunks to the separate error parser, never the SSE
+        // consumer. Ordinary calls and retryable/server failures stay opaque.
+        if (m->terminal_diagnostics && status >= 400 && status < 500 && t->used &&
+            status != 408 && status != 409 && status != 429 && m->should_retry <= 0) {
+            const char *type = header(t->easy, "Content-Type");
+            size_t n = sizeof("application/json") - 1;
+            if (type && !strncasecmp(type, "application/json", n) &&
+                (!type[n] || type[n] == ';' || type[n] == ' ')) return (int32_t)t->used;
+        }
         return 0;
     }
     if (t->used) return (int32_t)t->used;

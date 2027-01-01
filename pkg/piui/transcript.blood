@@ -16,7 +16,7 @@ priv fn listing(mut rows: Vec<str>, title: str, names: Vec<str>, expanded: bool,
     if title != "Context" { labels.sort() }
     if title == "Context" { rows.push("") }
     let group = Rich {}
-    put(mut group, "[$title]", colors.yellow)
+    put(mut group, "[$title]", colors.heading)
     put(mut group, "\n  ${std.text.join(labels, if expanded { "\n  " } else { ", " })}", colors.dim)
     paint_inset(mut rows, group, width, "", 0)
     rows.push("")
@@ -108,7 +108,7 @@ priv fn tool_lines(mut rows: Vec<str>, card: Card, width: u64, expanded: bool, c
     rows.push("")
     rows.push(blank(width, bg))
     let title = Rich {}
-    put(mut title, card.title, "1;${colors.text}")
+    put(mut title, card.title, if colors.tool_title.is_empty() { "1" } else { "1;${colors.tool_title}" })
     if !card.target.is_empty() {
         put(mut title, " ", "")
         put(mut title, card.target, colors.violet)
@@ -161,7 +161,7 @@ priv fn render_card(mut card: Card, width: u64, expanded: bool, hidden: bool, co
         "user" => {
             if card.separated { rows.push("") }
             rows.push(blank(width, colors.user_bg))
-            markdown(mut rows, card.text, width, colors.text, colors.user_bg, colors, inset)
+            markdown(mut rows, card.text, width, colors.user_text, colors.user_bg, colors, inset)
             rows.push(blank(width, colors.user_bg))
         }
         "assistant" => {
@@ -179,6 +179,9 @@ priv fn render_card(mut card: Card, width: u64, expanded: bool, hidden: bool, co
             if !card.text.is_empty() {
                 rows.push("")
                 plain(mut rows, card.text, colors.red, width, "", inset)
+            }
+            if card.suggest_bug {
+                plain(mut rows, "If this looks like a pi bug, use /bug to send a report to the developers.", colors.muted, width, "", inset)
             }
         }
         "tool" => tool_lines(mut rows, card, width, expanded, colors, inset)

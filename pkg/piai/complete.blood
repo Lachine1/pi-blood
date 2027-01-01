@@ -18,7 +18,8 @@ pub fn complete(req: piwire.Request, cancelled: () -> bool, emit: str -> ()) -> 
         Header { name: "Accept", value: "text/event-stream" }
     ]
     if !req.api_key.is_empty() { headers.push(Header { name: "Authorization", value: "Bearer ${req.api_key}" }) }
-    let request = Post { url, body, headers, timeout_ms: req.timeout_ms, retries: req.retries, allow_loopback_http: local }
+    let request = Post { url, body, headers, timeout_ms: req.timeout_ms, retries: req.retries,
+        allow_loopback_http: local, terminal_diagnostics: req.terminal_diagnostics }
     let decoder = Sse.new()
     let chat = Chat { provider: req.provider.clone() }
     let response = post(request, cancelled) { bytes => feed_chat(mut chat, mut decoder, bytes, false, emit) }
@@ -32,5 +33,6 @@ pub fn complete(req: piwire.Request, cancelled: () -> bool, emit: str -> ()) -> 
         if !cancelled() { emit(frame) }
     }
     if cancelled() && out.stop != "aborted" { return piwire.aborted() }
+    if out.stop == "error" { out.diagnostic = response.diagnostic }
     out
 }

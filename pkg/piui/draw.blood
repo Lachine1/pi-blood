@@ -88,7 +88,10 @@ priv fn regular_diff(old: Viewport, next: Frame, origin: Origin, invalidate: boo
             out.push(line)
             // Pi's main-screen Text/Markdown/editor components pad content to
             // width. Only expand dirty lines, not the retained transcript.
-            if old.buffer != .Shared {
+            // Pi's footer path is not a Text component. Leave any unused
+            // columns erased instead of selecting a line of trailing blanks.
+            let path = height >= 6 && i + 2 == next.rows.len()
+            if old.buffer != .Shared && !path {
                 let used = std.num.min(width, cells(clean(line)))
                 out.push(fill[used..])
             }
@@ -113,6 +116,11 @@ pub fn draw(mut s: Screen, width: u64, height: u64) -> str {
     let rows = std.num.min(height, 1024)
     let initial = s.viewport.frame.is_empty()
     let invalidate = initial || s.viewport.width != cols || s.viewport.height != rows
+    if s.system && s.report.changed {
+        let colors = system_palette(s.report, s.colors.indexed)
+        replace_colors(mut s, move colors)
+        s.report.changed = false
+    }
     let input = dock(mut s, cols, rows)
     let room = sub(rows, input.rows.len())
     let resized = invalidate && !initial
@@ -126,6 +134,18 @@ pub fn draw(mut s: Screen, width: u64, height: u64) -> str {
     if initial {
         out.push("\x1b[?2004h\x1b[0m")
         out.push(if s.layout.hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" })
+    }
+    if s.system && !s.report.requested {
+        s.report.requested = true
+        out.push(color_query())
+    }
+    if s.title_dirty {
+        s.title_dirty = false
+        let dir = single_line(s.welcome.directory)
+        if !dir.is_empty() {
+            let title = if s.name.is_empty() { "π - $dir" } else { "π - ${s.name} - $dir" }
+            out.push("\x1b]0;${clip(title, 512)}\x07")
+        }
     }
     if s.fullscreen { out.push(fullscreen_diff(s.viewport, next, invalidate)) }
     else { out.push(regular_diff(s.viewport, next, origin, invalidate, cols, rows)) }

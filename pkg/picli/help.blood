@@ -12,7 +12,7 @@ pub fn help() -> str {
       -p, --print                    Process each positional prompt in order and exit
           --mode text|json|rpc       Text (default), JSON events or JSONL RPC
           --tui-mode fullscreen|regular
-          --use-theme light|dark     Select a built-in theme (default: dark)
+          --use-theme THEME          Use system (default), light or dark
           --verbose                 Show startup help and resource details even when quiet
           --                         End options; @file prepends text to the first prompt
       -h, --help                     Show this help

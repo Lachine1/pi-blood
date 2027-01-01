@@ -11,7 +11,8 @@ test "picli: isolated defaults, modes and the option terminator" {
         assert opts.agent_dir == "/user/.pi-blood/agent"
         assert opts.session_dir == "/user/.pi-blood/agent/sessions/--src-one-two--"
         assert opts.mode == "text" && !opts.print && !opts.trusted && !opts.offline
-        assert opts.tui_mode == "fullscreen" && opts.theme == "dark"
+        assert opts.tui_mode == "fullscreen" && opts.theme == "system"
+        assert parse(["--use-theme", "system"], "/src").theme == "system"
         assert opts.prompt == "" && opts.additional_prompts.is_empty()
         assert opts.provider == "openai" && opts.api == "openai-completions"
         assert opts.model == "gpt-4o-mini"
@@ -44,6 +45,8 @@ test "picli: built-in themes follow CLI, trusted project, user and default order
         assert light.error == "" && light.theme == "light"
         let dark = parse(["--use-theme=dark"], "/src")
         assert dark.error == "" && dark.theme == "dark"
+        let system = parse(["--use-theme=system"], "/src")
+        assert system.error.is_empty() && system.theme == "system"
         assert parse(["--theme", "./custom.json"], "/src").error.contains("--theme")
         assert parse(["--use-theme", "custom"], "/src").error.contains("--use-theme")
         assert parse(["--use-theme"], "/src").error.contains("--use-theme")

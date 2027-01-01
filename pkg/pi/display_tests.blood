@@ -1,5 +1,18 @@
 namespace pi
 
+test "home skills and an empty directory do not trigger a project trust warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.agents/skills/global")?
+        std.sys.Fs.make_dir_all("/home/u/repo/child")?
+        assert !skipped_project_resources("/home/u", "/home/u")
+        assert !skipped_project_resources("/home/u/repo/child", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/repo/.agents/skills")?
+        assert skipped_project_resources("/home/u/repo/child", "/home/u")
+        std.sys.Fs.make_dir_all("/work/.pi/prompts")?
+        assert skipped_project_resources("/work", "/home/u")
+    }
+}
+
 test "a clean standalone pane is different from a shell even at row zero" {
     let id = "%9"
     let tty = "/dev/pts/5"

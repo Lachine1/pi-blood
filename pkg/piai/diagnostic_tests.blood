@@ -1,0 +1,16 @@
+namespace piai
+
+test "a terminal error cannot echo a credential, inject escapes or display arbitrary additional fields" {
+    let headers = [Header { name: "Authorization", value: "Bearer fixturevalue" }]
+    for text in ["fixturevalue", "prefix FIXTUREVALUE!", "sk-omitted", "unsafe\x1b[2J", "\x1b]0;name\x07", "https://other/", "x\nextra"] {
+        let problem = "{\"error\":{\"message\":${piwire.quote(text)}}}"
+        assert diagnostic_text(401, problem, headers).is_empty()
+    }
+    for text in ["bad", "[]", "{}", r#"{"error":{"message":[]}}"#, r#"{"error":{"message":"invalid key","type":"fixturevalue"}}"#] {
+        assert diagnostic_text(401, text, headers).is_empty()
+    }
+    let problem = r#"{"error":{"message":"Invalid API key format","metadata":{"request":"fixturevalue"}}}"#
+    assert diagnostic_text(401, problem, headers) == r#"401: {"message":"Invalid API key format"}"#
+    assert diagnostic_text(307, problem, headers).is_empty()
+    assert diagnostic_text(500, problem, headers).is_empty()
+}

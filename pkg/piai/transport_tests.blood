@@ -2,6 +2,82 @@
 // service, or environment credentials are needed to run this test suite.
 namespace piai
 
+@timeout(ms: 8000)
+test "transport: error details are restricted to the editor and never reach the response stream" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = piwire.Request { model: "demo", base_url: "http://127.0.0.1:$port", api_key: "loopback-only", timeout_ms: 1500, retries: 0 }
+        let fault = r#"{"message":"Model unavailable","type":"invalid_request_error","param":null,"code":"model_not_found"}"#
+        let body = "{\"error\":$fault}"
+        for show in [false, true] {
+            req.terminal_diagnostics = show
+            scope {
+                let task = fork { complete(req, { => false }, { _ => () }) }
+                let sent = reply(listener, "HTTP/1.1 404 Missing\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n$body") ?? ""
+                let answer = std.tasks.Task.join_ok(move task)
+                assert !sent.is_empty() && answer.stop == "error" && answer.calls.is_empty()
+                assert answer.text.is_empty() && answer.error == "Provider HTTP 404"
+                assert answer.diagnostic == (if show { "404: $fault" } else { "" })
+            }
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "transport: split error stays outside events and a broken body is not a diagnostic" {
+    provide { Curl, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let req = Post { url: "http://127.0.0.1:$port/v1", body: "{}", timeout_ms: 1500,
+            allow_loopback_http: true, terminal_diagnostics: true }
+        let body = r#"{"error":{"message":"Access denied"}}"#
+        for truncated in [false, true] {
+            let prefix_sent = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move prefix_sent)
+            let polled = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move polled)
+            scope {
+                let task = fork {
+                    let payload = false
+                    let checks: u64 = 0
+                    let response = post(req, { =>
+                        // Cancellation is checked on each side of curl_step.
+                        // Require a complete step while the suffix is withheld.
+                        if prefix_sent.is_set() {
+                            checks += 1
+                            if checks == 4 { polled.notify_all() }
+                        }
+                        false
+                    }) { _ =>
+                        payload = true
+                        true
+                    }
+                    (payload, response)
+                }
+                let fd = std.sys.Net.accept(listener) catch { e => {
+                    std.tasks.Task.cancel(move task)
+                    fail e
+                } }
+                let sent = read_post(fd) ?? ""
+                let length = body.len() + (if truncated { 1 } else { 0 })
+                let start = try std.sys.Net.send(fd, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: $length\r\nConnection: close\r\n\r\n${body[..8]}")
+                prefix_sent.notify_all()
+                let split = polled.wait_timeout(1_000_000_000)
+                let end = try std.sys.Net.send(fd, body[8..])
+                std.sys.Net.close_quiet(move fd)
+                let (payload, response) = std.tasks.Task.join_ok(move task)
+                assert !sent.is_empty() && start.is_ok() && split && end.is_ok() && !payload
+                assert response.error == "Provider HTTP 401"
+                if truncated { assert response.diagnostic.is_empty() }
+                else { assert response.diagnostic == r#"401: {"message":"Access denied"}"# }
+            }
+        }
+    }
+}
+
 priv fn read_post(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < 65_536 {

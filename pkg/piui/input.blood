@@ -409,6 +409,9 @@ priv fn decode_burst(mut s: Screen, mut burst: Burst, single: bool) -> Vec<str> 
             } else if seq.starts_with("\x1b[") && seq.ends_with("R") {
                 cursor_report(mut s.viewport, seq)
                 s.input.after_cr = cr
+            } else if seq.starts_with("\x1b]") || (seq.starts_with("\x1b[?") && seq.ends_with("c")) {
+                color_reply(mut s.report, seq)
+                s.input.after_cr = cr
             } else if seq == PASTE_START {
                 s.input.pasting = true
                 s.input.armed = .Ignore

@@ -4,6 +4,22 @@ Pi's MIT notice in `LICENSE` covers translated Pi code and the selected model me
 
 `pkg/pifiles/unicode_data.blood` and `pkg/piui/width_tables.blood` contain derived Unicode data. See also the embedded notice in the normalization table and <https://www.unicode.org/license.txt>.
 
+## OKLab and OKHSL
+
+`pkg/piui/oklab.blood` translates Pi's `packages/tui/src/oklab.ts` and color conversion routines.
+
+Oklab and OKHSL are Björn Ottosson's color spaces; OKHSL's saturation is relative to the sRGB gamut at
+each hue and lightness. This is a port of his reference implementation (https://bottosson.github.io/posts/colorpicker/),
+Copyright (c) 2021 Björn Ottosson, used under the MIT license:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions: The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED.
+
 ## UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE

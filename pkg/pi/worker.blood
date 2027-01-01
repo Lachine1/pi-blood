@@ -37,7 +37,8 @@ priv fn next_job(mut app: App) -> Job {
             provider: app.opts.provider.clone(), api: app.opts.api.clone(), model: app.opts.model.clone(),
             base_url: app.opts.base_url.clone(), api_key: app.opts.api_key.clone(), thinking: app.opts.thinking.clone(),
             system: app.agent.system.text.clone(), messages: for_provider(app.agent.messages), tools: app.agent.tools.clone(),
-            max_tokens: app.opts.max_tokens, retries: app.opts.retries, timeout_ms: app.opts.timeout_ms
+            max_tokens: app.opts.max_tokens, retries: app.opts.retries, timeout_ms: app.opts.timeout_ms,
+            terminal_diagnostics: app.terminal && !app.compact.active
         }
         if app.compact.active {
             req.tools.clear()
@@ -109,7 +110,13 @@ priv fn apply_packet(mut app: App, move p: Packet) needs { std.sys.Clock } {
         .Final(answer) => {
             let final = priced(app, answer)
             if app.compact.active { app.compact.answer = final }
-            else { piagent.accept(mut app.agent, final, now()) }
+            else {
+                if app.terminal && final.stop == "error" && !final.diagnostic.is_empty() {
+                    piui.provider_detail(mut app.ui, final.diagnostic)
+                    final.diagnostic.clear()
+                }
+                piagent.accept(mut app.agent, final, now())
+            }
         }
         _ if app.compact.active => {}
         .Delta(update) => piagent.delta(mut app.agent, update)

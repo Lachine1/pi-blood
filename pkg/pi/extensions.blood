@@ -34,7 +34,7 @@ priv fn registration_error(host: piext.Host) -> str {
         }
     }
     for cmd in host.commands {
-        if cmd is "help" | "new" | "resume" | "session" | "name" | "tree" | "fork" | "clone" | "compact" | "export" | "model" | "thinking" | "cycle-model" | "reload" | "abort" | "cancel" | "exit" | "quit" | "clear" | "settings" | "hotkeys" {
+        if cmd is "bug" | "new" | "resume" | "session" | "name" | "tree" | "fork" | "clone" | "compact" | "export" | "model" | "thinking" | "cycle-model" | "reload" | "abort" | "cancel" | "exit" | "quit" | "clear" | "settings" | "hotkeys" {
             return "Reserved command name: /$cmd"
         }
     }

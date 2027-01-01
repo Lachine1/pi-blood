@@ -49,8 +49,21 @@ pub fn system_prompt(opts: piwire.Options) -> Prompt {
     } else {
         section(mut fields, mut parts, "preamble", opts.system)
     }
-    section(mut fields, mut parts, "context", opts.append_system)
-    section(mut fields, mut parts, "model", "You are powered by the model ${opts.model} (provider: ${opts.provider}).")
+    if opts.skills_start is .Some(at) && at < opts.append_system.len() && opts.append_system.is_char_boundary(at) {
+        // The CLI already wrapped the skill block. Store it at the top level
+        // so a skill change doesn't replace the entire project context.
+        let prefix = opts.append_system[..at].clone()
+        section(mut fields, mut parts, "context", prefix.strip_suffix("\n\n") ?? prefix.clone())
+        let skills = opts.append_system[at..].clone()
+        fields.push("\"skills\":${piwire.quote(skills)}")
+        parts.push(move skills)
+    } else { section(mut fields, mut parts, "context", opts.append_system) }
+    let label = if opts.model_name.is_empty() || opts.model_name == opts.model {
+        "${opts.model} (provider: ${opts.provider})"
+    } else {
+        "${opts.model_name} (id: ${opts.model}, provider: ${opts.provider})"
+    }
+    section(mut fields, mut parts, "model", "You are powered by the model $label.")
     section(mut fields, mut parts, "cwd", opts.cwd)
     Prompt { text: std.text.join(parts, "\n\n"), sections: "{${std.text.join(fields, ",")}}" }
 }
