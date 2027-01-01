@@ -21,7 +21,30 @@ The example prints `The brass key hangs beside the blue door.` Change `examples/
 
 ## Performance
 
-On this Linux host, 0.1.4 cut time to the first fullscreen frame by **72.7%** compared with 0.1.3. With 61 skills loaded, it cut time to the first frame by **63.8%**. Both launch checks were faster in all 20 pairs.
+### Pi 1.12.0 vs. pi-blood 0.1.4
+
+The first fullscreen frame took **225.21 ms in upstream Pi** and **1.70 ms in pi-blood**. With the editor open, reading a file and displaying its contents took 79.46 ms in Pi and 7.61 ms in pi-blood.
+
+| Median, default CPU settings | Pi 1.12.0 | pi-blood 0.1.4 | Change vs Pi | Blood lower |
+|:--|--:|--:|--:|--:|
+| First fullscreen frame | 225.21 ms | 1.70 ms | -99.2% | 20/20 |
+| Launch, read a file and exit (`-p`) | 256.98 ms | 8.90 ms | -96.5% | 20/20 |
+| Enter to file-backed reply, fullscreen | 79.46 ms | 7.61 ms | -90.4% | 20/20 |
+| Key redraw after a 60 ms pause | 5.22 ms | 0.87 ms | -83.3% | 20/20 |
+| Key redraw immediately after a frame | 1.06 ms | 0.38 ms | -64.3% | 20/20 |
+| Immediate key redraw, inline mode | 0.64 ms | 0.28 ms | -55.2% | 18/20 |
+| Unicode paste, fullscreen | 18.90 ms | 0.81 ms | -95.7% | 20/20 |
+| Window resize, fullscreen | 5.02 ms | 0.72 ms | -85.6% | 20/20 |
+| Launch to first RPC state | 199.80 ms | 5.35 ms | -97.3% | 20/20 |
+| Idle memory, configured fullscreen client | 113.69 MiB | 14.06 MiB | -87.6% | 20/20 |
+
+Each row shows medians from 20 paired runs on the same Linux host. “Blood lower” counts the pairs where pi-blood took less time or used less memory. Both programs read real files using the same local provider. Terminal timings end when output reaches the pseudo-terminal, not when the monitor refreshes. They exclude hosted model latency.
+
+[All 25 measurements on both CPU profiles, with quartiles and raw samples](https://github.com/Lachine1/pi-blood/blob/main/benchmarks/README.md#comparison-with-pi-1120)
+
+### What changed from pi-blood 0.1.3
+
+In a separate run, 0.1.4 cut time to the first fullscreen frame by **72.7%** compared with 0.1.3. With 61 skills loaded, it cut time to the first frame by **63.8%**. Both launch checks were faster in all 20 pairs. Because this was a different run, the 0.1.4 medians can differ from those above.
 
 | Median, default CPU settings | pi-blood 0.1.3 | pi-blood 0.1.4 | Change |
 |:--|--:|--:|--:|
@@ -38,7 +61,7 @@ On this Linux host, 0.1.4 cut time to the first fullscreen frame by **72.7%** co
 
 The main tradeoff is memory. When a provider is configured, the editor prepares the HTTP client while you type. It used 3.07 MiB more before the first request. The first RPC state and fullscreen paste also took a little longer. Local commands and the offline fixture no longer load the HTTP library.
 
-These measurements use 20 paired rounds, local files and a loopback provider. Terminal timings stop when the PTY receives the output, not when a monitor displays it. They do not measure hosted model speed. The repository’s `benchmarks/README.md` compares both releases and upstream Pi 1.12.0, with raw samples and quartiles.
+[Full release comparison and reproduction steps](https://github.com/Lachine1/pi-blood/blob/main/benchmarks/README.md#what-changed-from-013)
 
 ## Use a model
 

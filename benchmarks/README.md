@@ -1,8 +1,8 @@
 # pi-blood 0.1.4 performance
 
-With 61 skills, the first frame reached a Linux PTY in **5.69 → 2.06 ms** and the full terminal palette settled in **5.92 → 2.51 ms**. These are medians for the previous and current releases on the default CPU profile. The tradeoff is 3.07 MiB more idle memory with a configured provider. All file reads used real files. No hosted inference was timed.
+Upstream Pi 1.12.0 took **225.21 ms** to draw its first fullscreen frame. On the same Linux host, pi-blood 0.1.4 took **1.70 ms**. A file read from the open editor took **79.46 ms** in Pi and **7.61 ms** in pi-blood. These are default-profile medians. No hosted inference was timed.
 
-[Previous release comparison](#what-changed-from-013) · [Upstream comparison](#comparison-with-pi-1120) · [Idle cost](#idle-cost) · [Reproduce](#how-to-reproduce-it)
+[Upstream comparison](#comparison-with-pi-1120) · [Previous release comparison](#what-changed-from-013) · [Idle cost](#idle-cost) · [Reproduce](#how-to-reproduce-it)
 
 ## How to read the tables
 
@@ -11,6 +11,77 @@ Each cell is **median [25th–75th percentile]** across 20 fresh processes. Each
 The change column is `100 × (new median / baseline median − 1)`, computed before rounding. A negative number means lower time, memory or output. The final column counts pairs in which 0.1.4 was strictly lower. Repeated keys, resizes and state calls first reduce to the median within a process. The scorers use inclusive quartiles, keep every measured observation and exclude all warmups. Memory and byte counts are not timings. Each table comes from its own run, so the 0.1.4 numbers need not be identical between comparisons. There is no claim of statistical significance on this shared machine.
 
 The test host was a shared Linux VM: 13th Gen Intel(R) Core(TM) i5-13400F, x86-64, glibc 2.41, libcurl 8.14.1, Python 3.13.5 and fdfind 10.2.0. [Upstream Pi](https://github.com/earendil-works/pi/tree/145f6b3a1f9239e82e587ad60a17290227ae1b55/packages/coding-agent) was npm `@earendil-works/pi-coding-agent@1.12.0` on Node v22.24.0. Both native binaries used Blood 0.0.28, Clang 19 and `--release`. The new executable is 3,418,552 bytes.
+
+## Comparison with Pi 1.12.0
+
+[Default samples](results/0.1.4-default.json) · [Single-CPU samples](results/0.1.4-single.json) · [Upstream comparison runner](run.py)
+
+In the two complete profiles, 0.1.4 recorded lower medians than Pi on all 19 timings, four RSS snapshots and two byte counts. Of 1,000 paired metric comparisons, 997 favored the native build. The other three were back-to-back key redraws. These measurements share processes: they came from 200 measured program pairs, not 1,000 independent launches. The idle windows are separate.
+
+The [first default profile](rejected/0.1.4-default-zero-cpu.json) failed the existing positive CPU-time check. Linux accounted zero CPU time for two `--version` children, in rounds 0 and 14. The entire profile was rejected and repeated, including warmups. Neither the runner nor its thresholds changed. The [scorer tests](test_bench.py) require that file to fail validation. None of its samples are in either table.
+
+### Four logical CPUs: all 25 upstream comparisons
+
+| Measurement | Pi 1.12.0 | pi-blood 0.1.4 | Change | Blood lower |
+|:--|--:|--:|--:|--:|
+| `--version`: elapsed (ms) | 165.14 [162.53–168.62] | 0.89 [0.84–1.41] | -99.5% | 20/20 |
+| `--version`: CPU time (ms) | 204.12 [201.71–206.11] | 0.73 [0.71–1.23] | -99.6% | 20/20 |
+| `-p` read: elapsed (ms) | 256.98 [253.07–259.30] | 8.90 [8.79–9.18] | -96.5% | 20/20 |
+| `-p` read: CPU time (ms) | 325.46 [323.30–329.58] | 7.45 [7.31–7.98] | -97.7% | 20/20 |
+| RPC: launch to state (ms) | 199.80 [198.40–202.94] | 5.35 [5.01–5.85] | -97.3% | 20/20 |
+| RPC: warm state (µs) | 68.53 [66.92–74.48] | 42.51 [42.03–43.28] | -38.0% | 20/20 |
+| RPC: prompt to settled (ms) | 52.86 [51.59–54.06] | 2.90 [2.81–3.04] | -94.5% | 20/20 |
+| Fullscreen: first frame (ms) | 225.21 [221.57–227.19] | 1.70 [1.43–1.95] | -99.2% | 20/20 |
+| Fullscreen: idle RSS (MiB) | 113.69 [112.92–113.96] | 14.06 [14.00–14.13] | -87.6% | 20/20 |
+| Fullscreen: paced key (ms) | 5.22 [4.64–5.58] | 0.87 [0.57–1.01] | -83.3% | 20/20 |
+| Fullscreen: back-to-back key (ms) | 1.06 [0.68–1.18] | 0.38 [0.16–0.50] | -64.3% | 20/20 |
+| Fullscreen: Unicode paste (ms) | 18.90 [17.81–21.48] | 0.81 [0.48–1.16] | -95.7% | 20/20 |
+| Fullscreen: resize (ms) | 5.02 [4.28–5.33] | 0.72 [0.58–0.80] | -85.6% | 20/20 |
+| Fullscreen: Enter to reply (ms) | 79.46 [77.94–80.50] | 7.61 [5.81–10.91] | -90.4% | 20/20 |
+| Fullscreen: post-reply RSS (MiB) | 121.38 [120.60–121.70] | 14.61 [14.52–14.70] | -88.0% | 20/20 |
+| Fullscreen: terminal output (KiB) | 18.18 [18.18–18.31] | 10.43 [10.43–10.43] | -42.6% | 20/20 |
+| Inline: first frame (ms) | 224.62 [222.41–227.55] | 1.72 [1.54–1.93] | -99.2% | 20/20 |
+| Inline: idle RSS (MiB) | 113.19 [112.86–113.64] | 14.08 [14.00–14.13] | -87.6% | 20/20 |
+| Inline: paced key (ms) | 3.94 [3.27–5.04] | 0.61 [0.51–0.74] | -84.5% | 20/20 |
+| Inline: back-to-back key (ms) | 0.64 [0.54–0.82] | 0.28 [0.11–0.50] | -55.2% | 18/20 |
+| Inline: Unicode paste (ms) | 18.42 [16.60–20.62] | 0.76 [0.61–1.05] | -95.9% | 20/20 |
+| Inline: resize (ms) | 4.26 [3.51–4.98] | 0.87 [0.59–1.07] | -79.5% | 20/20 |
+| Inline: Enter to reply (ms) | 79.54 [77.21–82.03] | 8.55 [7.65–9.95] | -89.3% | 20/20 |
+| Inline: post-reply RSS (MiB) | 121.04 [120.54–121.41] | 14.63 [14.59–14.68] | -87.9% | 20/20 |
+| Inline: terminal output (KiB) | 18.23 [18.23–19.30] | 11.19 [11.19–11.19] | -38.6% | 20/20 |
+
+<details>
+<summary>One logical CPU: all 25 upstream comparisons</summary>
+
+| Measurement | Pi 1.12.0 | pi-blood 0.1.4 | Change | Blood lower |
+|:--|--:|--:|--:|--:|
+| `--version`: elapsed (ms) | 195.32 [191.56–197.35] | 0.93 [0.87–1.30] | -99.5% | 20/20 |
+| `--version`: CPU time (ms) | 191.25 [187.50–193.25] | 0.66 [0.64–1.00] | -99.7% | 20/20 |
+| `-p` read: elapsed (ms) | 289.15 [285.62–292.98] | 8.64 [8.45–9.16] | -97.0% | 20/20 |
+| `-p` read: CPU time (ms) | 283.62 [280.75–287.97] | 6.38 [6.26–6.81] | -97.7% | 20/20 |
+| RPC: launch to state (ms) | 235.87 [233.80–238.27] | 5.24 [5.04–5.56] | -97.8% | 20/20 |
+| RPC: warm state (µs) | 76.49 [69.04–87.39] | 42.24 [41.48–43.80] | -44.8% | 20/20 |
+| RPC: prompt to settled (ms) | 49.26 [48.83–50.44] | 2.91 [2.83–3.04] | -94.1% | 20/20 |
+| Fullscreen: first frame (ms) | 276.32 [273.75–279.68] | 2.25 [1.88–2.48] | -99.2% | 20/20 |
+| Fullscreen: idle RSS (MiB) | 113.26 [112.86–113.48] | 14.04 [14.01–14.12] | -87.6% | 20/20 |
+| Fullscreen: paced key (ms) | 5.37 [3.65–5.77] | 0.65 [0.56–0.83] | -87.9% | 20/20 |
+| Fullscreen: back-to-back key (ms) | 1.04 [0.86–1.16] | 0.41 [0.15–0.53] | -60.2% | 19/20 |
+| Fullscreen: Unicode paste (ms) | 18.01 [17.08–18.92] | 0.71 [0.34–0.95] | -96.0% | 20/20 |
+| Fullscreen: resize (ms) | 6.27 [5.82–6.95] | 0.69 [0.57–0.92] | -88.9% | 20/20 |
+| Fullscreen: Enter to reply (ms) | 82.66 [81.67–84.31] | 8.10 [6.11–9.67] | -90.2% | 20/20 |
+| Fullscreen: post-reply RSS (MiB) | 121.98 [121.58–122.13] | 14.57 [14.54–14.61] | -88.1% | 20/20 |
+| Fullscreen: terminal output (KiB) | 18.31 [18.31–18.31] | 10.43 [10.43–10.43] | -43.0% | 20/20 |
+| Inline: first frame (ms) | 275.12 [273.21–278.04] | 1.90 [1.63–2.26] | -99.3% | 20/20 |
+| Inline: idle RSS (MiB) | 113.15 [112.96–113.36] | 14.11 [14.04–14.15] | -87.5% | 20/20 |
+| Inline: paced key (ms) | 4.47 [3.74–5.04] | 0.87 [0.81–0.93] | -80.6% | 20/20 |
+| Inline: back-to-back key (ms) | 0.72 [0.62–1.12] | 0.26 [0.18–0.39] | -63.9% | 20/20 |
+| Inline: Unicode paste (ms) | 19.00 [17.66–20.15] | 0.81 [0.46–1.15] | -95.7% | 20/20 |
+| Inline: resize (ms) | 4.52 [3.61–5.18] | 0.75 [0.68–1.01] | -83.4% | 20/20 |
+| Inline: Enter to reply (ms) | 80.19 [78.87–82.74] | 7.95 [4.77–11.78] | -90.1% | 20/20 |
+| Inline: post-reply RSS (MiB) | 121.92 [121.79–122.07] | 14.61 [14.55–14.67] | -88.0% | 20/20 |
+| Inline: terminal output (KiB) | 19.30 [19.30–19.30] | 11.19 [11.19–11.19] | -42.0% | 20/20 |
+
+</details>
 
 ## What changed from 0.1.3
 
@@ -116,80 +187,6 @@ Each profile ran 20 measured rounds, with 8 pairs per round after 2 discarded ro
 - **Populated home.** A 188×49 fullscreen PTY starts with the default theme and 61 generated `SKILL.md` files. The driver verifies all names, responds to the foreground, background and 16 palette queries, and measures the completed redraw separately from first paint. It then types the prompt one character per frame, pastes the Unicode suffix, submits it, and requires the actual file marker and final usage footer.
 - **Long session.** `--session` opens fresh copies of a deterministic Pi v3 log with 1,000 messages. The first state has to match the expected model, name and message count. Then come 32 warm state requests and a real tool turn. Both prompt timings start with the same request. Acknowledgement stops at `started`; completion requires `agent_settled`, a successful file read and the matching final answer.
 
-## Comparison with Pi 1.12.0
-
-[Default samples](results/0.1.4-default.json) · [Single-CPU samples](results/0.1.4-single.json) · [Upstream comparison runner](run.py)
-
-In the two complete profiles, 0.1.4 recorded lower medians than Pi on all 19 timings, four RSS snapshots and two byte counts. Of 1,000 paired metric comparisons, 997 favored the native build. The other three were back-to-back key redraws. These measurements share processes: they came from 200 measured program pairs, not 1,000 independent launches. The idle windows are separate.
-
-The [first default profile](rejected/0.1.4-default-zero-cpu.json) failed the existing positive CPU-time check. Linux accounted zero CPU time for two `--version` children, in rounds 0 and 14. The entire profile was rejected and repeated, including warmups. Neither the runner nor its thresholds changed. The [scorer tests](test_bench.py) require that file to fail validation. None of its samples are in either table.
-
-<details>
-<summary>Four logical CPUs: all 25 upstream comparisons</summary>
-
-| Measurement | Pi 1.12.0 | pi-blood 0.1.4 | Change | Blood lower |
-|:--|--:|--:|--:|--:|
-| `--version`: elapsed (ms) | 165.14 [162.53–168.62] | 0.89 [0.84–1.41] | -99.5% | 20/20 |
-| `--version`: CPU time (ms) | 204.12 [201.71–206.11] | 0.73 [0.71–1.23] | -99.6% | 20/20 |
-| `-p` read: elapsed (ms) | 256.98 [253.07–259.30] | 8.90 [8.79–9.18] | -96.5% | 20/20 |
-| `-p` read: CPU time (ms) | 325.46 [323.30–329.58] | 7.45 [7.31–7.98] | -97.7% | 20/20 |
-| RPC: launch to state (ms) | 199.80 [198.40–202.94] | 5.35 [5.01–5.85] | -97.3% | 20/20 |
-| RPC: warm state (µs) | 68.53 [66.92–74.48] | 42.51 [42.03–43.28] | -38.0% | 20/20 |
-| RPC: prompt to settled (ms) | 52.86 [51.59–54.06] | 2.90 [2.81–3.04] | -94.5% | 20/20 |
-| Fullscreen: first frame (ms) | 225.21 [221.57–227.19] | 1.70 [1.43–1.95] | -99.2% | 20/20 |
-| Fullscreen: idle RSS (MiB) | 113.69 [112.92–113.96] | 14.06 [14.00–14.13] | -87.6% | 20/20 |
-| Fullscreen: paced key (ms) | 5.22 [4.64–5.58] | 0.87 [0.57–1.01] | -83.3% | 20/20 |
-| Fullscreen: back-to-back key (ms) | 1.06 [0.68–1.18] | 0.38 [0.16–0.50] | -64.3% | 20/20 |
-| Fullscreen: Unicode paste (ms) | 18.90 [17.81–21.48] | 0.81 [0.48–1.16] | -95.7% | 20/20 |
-| Fullscreen: resize (ms) | 5.02 [4.28–5.33] | 0.72 [0.58–0.80] | -85.6% | 20/20 |
-| Fullscreen: Enter to reply (ms) | 79.46 [77.94–80.50] | 7.61 [5.81–10.91] | -90.4% | 20/20 |
-| Fullscreen: post-reply RSS (MiB) | 121.38 [120.60–121.70] | 14.61 [14.52–14.70] | -88.0% | 20/20 |
-| Fullscreen: terminal output (KiB) | 18.18 [18.18–18.31] | 10.43 [10.43–10.43] | -42.6% | 20/20 |
-| Inline: first frame (ms) | 224.62 [222.41–227.55] | 1.72 [1.54–1.93] | -99.2% | 20/20 |
-| Inline: idle RSS (MiB) | 113.19 [112.86–113.64] | 14.08 [14.00–14.13] | -87.6% | 20/20 |
-| Inline: paced key (ms) | 3.94 [3.27–5.04] | 0.61 [0.51–0.74] | -84.5% | 20/20 |
-| Inline: back-to-back key (ms) | 0.64 [0.54–0.82] | 0.28 [0.11–0.50] | -55.2% | 18/20 |
-| Inline: Unicode paste (ms) | 18.42 [16.60–20.62] | 0.76 [0.61–1.05] | -95.9% | 20/20 |
-| Inline: resize (ms) | 4.26 [3.51–4.98] | 0.87 [0.59–1.07] | -79.5% | 20/20 |
-| Inline: Enter to reply (ms) | 79.54 [77.21–82.03] | 8.55 [7.65–9.95] | -89.3% | 20/20 |
-| Inline: post-reply RSS (MiB) | 121.04 [120.54–121.41] | 14.63 [14.59–14.68] | -87.9% | 20/20 |
-| Inline: terminal output (KiB) | 18.23 [18.23–19.30] | 11.19 [11.19–11.19] | -38.6% | 20/20 |
-
-</details>
-
-<details>
-<summary>One logical CPU: all 25 upstream comparisons</summary>
-
-| Measurement | Pi 1.12.0 | pi-blood 0.1.4 | Change | Blood lower |
-|:--|--:|--:|--:|--:|
-| `--version`: elapsed (ms) | 195.32 [191.56–197.35] | 0.93 [0.87–1.30] | -99.5% | 20/20 |
-| `--version`: CPU time (ms) | 191.25 [187.50–193.25] | 0.66 [0.64–1.00] | -99.7% | 20/20 |
-| `-p` read: elapsed (ms) | 289.15 [285.62–292.98] | 8.64 [8.45–9.16] | -97.0% | 20/20 |
-| `-p` read: CPU time (ms) | 283.62 [280.75–287.97] | 6.38 [6.26–6.81] | -97.7% | 20/20 |
-| RPC: launch to state (ms) | 235.87 [233.80–238.27] | 5.24 [5.04–5.56] | -97.8% | 20/20 |
-| RPC: warm state (µs) | 76.49 [69.04–87.39] | 42.24 [41.48–43.80] | -44.8% | 20/20 |
-| RPC: prompt to settled (ms) | 49.26 [48.83–50.44] | 2.91 [2.83–3.04] | -94.1% | 20/20 |
-| Fullscreen: first frame (ms) | 276.32 [273.75–279.68] | 2.25 [1.88–2.48] | -99.2% | 20/20 |
-| Fullscreen: idle RSS (MiB) | 113.26 [112.86–113.48] | 14.04 [14.01–14.12] | -87.6% | 20/20 |
-| Fullscreen: paced key (ms) | 5.37 [3.65–5.77] | 0.65 [0.56–0.83] | -87.9% | 20/20 |
-| Fullscreen: back-to-back key (ms) | 1.04 [0.86–1.16] | 0.41 [0.15–0.53] | -60.2% | 19/20 |
-| Fullscreen: Unicode paste (ms) | 18.01 [17.08–18.92] | 0.71 [0.34–0.95] | -96.0% | 20/20 |
-| Fullscreen: resize (ms) | 6.27 [5.82–6.95] | 0.69 [0.57–0.92] | -88.9% | 20/20 |
-| Fullscreen: Enter to reply (ms) | 82.66 [81.67–84.31] | 8.10 [6.11–9.67] | -90.2% | 20/20 |
-| Fullscreen: post-reply RSS (MiB) | 121.98 [121.58–122.13] | 14.57 [14.54–14.61] | -88.1% | 20/20 |
-| Fullscreen: terminal output (KiB) | 18.31 [18.31–18.31] | 10.43 [10.43–10.43] | -43.0% | 20/20 |
-| Inline: first frame (ms) | 275.12 [273.21–278.04] | 1.90 [1.63–2.26] | -99.3% | 20/20 |
-| Inline: idle RSS (MiB) | 113.15 [112.96–113.36] | 14.11 [14.04–14.15] | -87.5% | 20/20 |
-| Inline: paced key (ms) | 4.47 [3.74–5.04] | 0.87 [0.81–0.93] | -80.6% | 20/20 |
-| Inline: back-to-back key (ms) | 0.72 [0.62–1.12] | 0.26 [0.18–0.39] | -63.9% | 20/20 |
-| Inline: Unicode paste (ms) | 19.00 [17.66–20.15] | 0.81 [0.46–1.15] | -95.7% | 20/20 |
-| Inline: resize (ms) | 4.52 [3.61–5.18] | 0.75 [0.68–1.01] | -83.4% | 20/20 |
-| Inline: Enter to reply (ms) | 80.19 [78.87–82.74] | 7.95 [4.77–11.78] | -90.1% | 20/20 |
-| Inline: post-reply RSS (MiB) | 121.92 [121.79–122.07] | 14.61 [14.55–14.67] | -88.0% | 20/20 |
-| Inline: terminal output (KiB) | 19.30 [19.30–19.30] | 11.19 [11.19–11.19] | -42.0% | 20/20 |
-
-</details>
-
 ## Idle cost
 
 Across 12 idle windows totaling 48.17 seconds, 0.1.4 recorded no process CPU ticks, voluntary main-thread context switches or PTY output. A tick here is 10 ms. Zero recorded ticks cannot rule out work below that resolution.
@@ -219,7 +216,7 @@ The [runner](run.py) invokes each CLI directly, one at a time. Each sample start
 
 From the root of this checkout, `python3 -B benchmarks/test_bench.py` validates the archived samples and includes negative controls for missing records, stale frames, bad timestamps and mismatched inputs. No provider or npm install is needed to check the saved data.
 
-To time a new run, use Linux with Python 3.11+, a PTY, `pidfd_open`, `/proc`, `fd` (or `fdfind`), `rg` and at least two available CPUs. Use the released [0.1.3 binary](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.3) as the earlier version, and build the current source using `BLOOD_CC=clang-19 BLOOD_JOBS=2 bash scripts/build.sh --release`. Use `--previous` to name the old executable and `--current` for the new one. The optional upstream comparison needs the Pi 1.12.0 CLI from an isolated installation, plus Node in `/usr/bin` or `/bin`.
+To time a new run, use Linux with Python 3.11+, a PTY, `pidfd_open`, `/proc`, `fd` (or `fdfind`), `rg` and at least two available CPUs. Use the released [0.1.3 binary](https://github.com/Lachine1/pi-blood/releases/tag/v0.1.3) as the earlier version, and build the current source using `BLOOD_CC=clang-19 BLOOD_JOBS=2 bash scripts/build.sh --release`. Use `--previous` to name the old executable and `--current` for the new one. The upstream comparison needs the Pi 1.12.0 CLI from an isolated installation, plus Node in `/usr/bin` or `/bin`.
 
 Set `old`, `fd_bin` and `ref` to absolute paths for those three executables. Choose the control and application CPUs from `lscpu -e=CPU,CORE,SOCKET` and the allowed affinity mask. For each runner, use `--cpu all` and then `--cpu 2` with a new output name. Run one at a time. A failed execution leaves a `.partial` checkpoint. The timing scorers also check the complete trial order, input digests and sample counts.
 
@@ -231,4 +228,4 @@ python3 -B benchmarks/report.py upstream.json --check-inputs
 python3 -B benchmarks/measure_idle.py --binary out/pi-blood --before "$old" --reference "$ref" --cpu 2 --control-cpu 0 --fd "$fd_bin" --seconds 4 --out idle.json
 ```
 
-Add `--json` to either timing report for unrounded medians and quartiles, or `--check benchmarks/README.md` to compare a saved sample set to these tables. The upstream runner still differs from the [0.1.2 report](https://github.com/Lachine1/pi-blood/tree/v0.1.2/benchmarks) only in the version pin. `report.py` reconstructs that one line to verify older runner hashes. Earlier raw measurements remain in `results/`.
+Add `--json` to either timing report for unrounded medians and quartiles, or `--check benchmarks/README.md` to compare a saved sample set to these tables. Run `python3 -B benchmarks/test_bench.py` to check the README summary against the paired Pi results. The upstream runner still differs from the [0.1.2 report](https://github.com/Lachine1/pi-blood/tree/v0.1.2/benchmarks) only in the version pin. `report.py` reconstructs that one line to verify older runner hashes. Earlier raw measurements remain in `results/`.

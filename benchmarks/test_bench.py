@@ -66,6 +66,44 @@ class ReportTests(unittest.TestCase):
                     table = report.table(stats, raw["environment"]["blood"])
                     self.assertIn(f"| pi-blood {version} |", table.splitlines()[0])
 
+    def test_readmes_lead_with_upstream_pi_and_paired_results(self):
+        # Native release comparisons are separate runs. Their current-version
+        # medians must not be spliced into an upstream comparison.
+        version = report.PORT_VERSION.split()[1]
+        root = Path(__file__).resolve().parent
+        raw = json.loads((root / f"results/{version}-default.json").read_text())
+        self.assertEqual(raw["environment"]["blood"], report.PORT_VERSION)
+        self.assertEqual(raw["app_cpus"], raw["environment"]["logical_cpus_allowed"])
+        stats = report.summarize(raw, check_hashes=True)
+        heading = f"| Pi {report.REF_VERSION} | pi-blood {version} |"
+        doc = (root.parent / "README.md").read_text(encoding="utf-8")
+        section = doc.split("\n## Performance\n", 1)[1].split("\n## ", 1)[0]
+        table = section.split("\n|", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertIn(heading, table[0])
+        self.assertNotIn("<details", section.split("\n|", 1)[0])
+        metrics = {
+            "First fullscreen frame": "fullscreen.startup_ns",
+            "Launch, read a file and exit (`-p`)": "print.wall_ns",
+            "Enter to file-backed reply, fullscreen": "fullscreen.read_ns",
+            "Key redraw after a 60 ms pause": "fullscreen.paced_ns",
+            "Key redraw immediately after a frame": "fullscreen.rapid_ns",
+            "Immediate key redraw, inline mode": "regular.rapid_ns",
+            "Unicode paste, fullscreen": "fullscreen.paste_ns",
+            "Window resize, fullscreen": "fullscreen.resize_ns",
+            "Launch to first RPC state": "rpc.first_state_ns",
+            "Idle memory, configured fullscreen client": "fullscreen.idle_rss_kib",
+        }
+        self.assertEqual(len(table[2:]), len(metrics))
+        for line in table[2:]:
+            label, *cells = [cell.strip() for cell in line.strip("|").split("|")]
+            row = stats[metrics.pop(label)]
+            values = [f"{row[p]['median']:.2f} {row['unit']}" for p in ("pi", "blood")]
+            values.extend([f"{row['change_pct']:+.1f}%", f"{row['blood_lower']}/{row['pairs']}"])
+            self.assertEqual(cells, values, label)
+        full = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn(heading, next(line for line in full.splitlines() if line.startswith("|")))
+        self.assertIn(report.table(stats, report.PORT_VERSION), full)
+
     def test_zero_accounting_rejects_the_entire_profile(self):
         data = json.loads((Path(__file__).parent / "rejected/0.1.4-default-zero-cpu.json").read_text())
         self.assertEqual(len(data["samples"]), data["rounds"] * len(report.WORKLOADS))
